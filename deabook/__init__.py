@@ -2,7 +2,7 @@
 
 __author__ = """advancehs"""
 __email__ = "1019753743@qq.com"
-__version__ = "0.0.11"
+__version__ = "0.0.12"
 
 from importlib.resources import files
 from pathlib import Path

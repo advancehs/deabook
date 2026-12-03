@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.0.12] - 2026-12-03
+
+### Released
+
+- Publish the current source, including the changes documented under 0.0.11.
+  The historical v0.0.11 Git tag is preserved; its source was never uploaded
+  to PyPI.
+- Remove the seven Knitro numerical tests associated with the deleted chapter;
+  keep general solver-interface tests and all remaining model checks.
+
 ## [0.0.11]
 
 ### Added
