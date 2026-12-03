@@ -25,7 +25,11 @@ jobs:
               with:
                   python-version: ${{ matrix.python-version }}
 
-            - name: Install package
-              run: pip install .
-            - name: Test import
-              run: python -c "import deabook; print('deabook import successful')"
+            - name: Build and install wheel
+              run: |
+                  python -m pip install build
+                  python -m build --wheel
+                  python -m pip install dist/*.whl
+            - name: Test installed wheel data outside checkout
+              working-directory: ${{ runner.temp }}
+              run: python "${{ github.workspace }}/.github/scripts/check_installed_data.py"

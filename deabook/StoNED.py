@@ -1,882 +1,730 @@
 # import dependencies
+import warnings
+
 import numpy as np
-import pandas
 import pandas as pd
-import math
-import scipy.stats as stats
 import scipy.optimize as opt
-from dataclasses import dataclass
+import scipy.stats as stats
+
 from .utils import tools
 from .constant import CET_ADDI, CET_MULT, FUN_PROD, FUN_COST, RED_MOM, RED_QLE, RED_KDE
-from pyomo.environ import   exp
-from math import sqrt, pi, log
-from scipy.signal import convolve, correlate
-
-
-@dataclass
-class StoNEDContext:
-    """Small adapter around model variants used by StoNED."""
-
-    model: object
-    family: str
-    basexy: object = None
-    gb: object = None
-    gddf_er: object = None
-    gddf: object = None
-    gresidual: object = None
-    basexy_old: object = None
-
-    @classmethod
-    def from_model(cls, model):
-        name = model.__class__.__name__
-        if not hasattr(model, "get_residual"):
-            raise ValueError(f"Unsupported StoNED model type without residuals: {name}")
-        if not hasattr(model, "fun"):
-            raise ValueError(f"Unsupported StoNED model type without production/cost flag: {name}")
-
-        return cls(
-            model=model,
-            family=name,
-            basexy=getattr(model, "basexyb", getattr(model, "basexy", None)),
-            gb=getattr(model, "gb", None),
-            gddf_er=getattr(model, "gddf_er", None),
-            gddf=getattr(model, "gddf", None),
-            gresidual=getattr(model, "gresidual", None),
-            basexy_old=getattr(model, "basexyb_old", None),
-        )
-
-    @property
-    def is_ddf(self):
-        return "DDF" in self.family or self.family in ["CNLSDDF", "CNLSDDFG", "CNLSDDFweak", "CNLSDDFweakG"]
-
-    @property
-    def is_meta_ddf(self):
-        return self.family in ["CNLSSDweakmeta", "CNLSDDFweakmeta"]
 
 
 class StoNED:
-    """Stochastic nonparametric envelopment of data (StoNED)
+    """Two-step StoNED residual decomposition.
+
+    The default is normal noise and half-normal inefficiency. Set
+    distribution='truncated_normal' to estimate the additional latent mean.
+    get_technical_inefficiency() returns E[u | e], in the model's own units.
+    RED_KDE fits these parametric error distributions by kernel minimum
+    distance; it is not Hall-Simar distribution-free boundary estimation.
+    kde_bandwidth is an optional positive bandwidth in residual units.
+    residual_location='estimate' adds a constant residual-location parameter;
+    its sample-mean estimate is included in the reported frontier shift.
+    residual_scale='log_ratio' explicitly assumes multiplicative errors around
+    a positive fitted coordinate. It is not the additive DDF error model.
     """
 
-    def __init__(self, model):
-        """StoNED
-        model: The input model for residual decomposition
-        """
-
-        # print(model.__class__.__name__) # CNLSSD
-
+    def __init__(self, model, distribution="half_normal", kde_bandwidth=None,
+                 residual_location="strict", residual_scale="model"):
+        if distribution not in ("half_normal", "truncated_normal"):
+            raise ValueError("distribution must be 'half_normal' or 'truncated_normal'.")
+        if model.fun not in (FUN_PROD, FUN_COST):
+            raise ValueError("Undefined production/cost frontier.")
+        if residual_location not in ("strict", "estimate"):
+            raise ValueError("residual_location must be 'strict' or 'estimate'.")
+        if residual_scale not in ("model", "log_ratio"):
+            raise ValueError("residual_scale must be 'model' or 'log_ratio'.")
+        if kde_bandwidth is not None:
+            kde_bandwidth = float(kde_bandwidth)
+            if not np.isfinite(kde_bandwidth) or kde_bandwidth <= 0:
+                raise ValueError("kde_bandwidth must be finite and strictly positive.")
+        tools.assert_optimized(model.optimization_status)
 
         self.model = model
-        self.context = StoNEDContext.from_model(model)
-        self.basexy = self.context.basexy
-        self.gb = self.context.gb
-        self.gddf_er = self.context.gddf_er
-        self.gddf = self.context.gddf
-        self.gresidual = self.context.gresidual
-        self.basexy_old = self.context.basexy_old
-
+        self.distribution = distribution
+        self.kde_bandwidth = kde_bandwidth
+        self.residual_location = residual_location
+        self.residual_scale = residual_scale
+        self.is_ddf = getattr(model, "distance_type", None) == "directional"
+        if getattr(model, "distance_type", None) is None:
+            self.is_ddf = "DDF" in model.__class__.__name__
+        self.cet = CET_ADDI if self.is_ddf else getattr(model, "cet", CET_ADDI)
         self.y = getattr(model, "y", None)
-        # self.data = model.data
-        # self.sent = model.sent
-        # self.z = model.z
         self.gy = getattr(model, "gy", None)
         self.gx = getattr(model, "gx", None)
-        # self.rts = model.rts
-        # self.fun = model.fun
+        self.gb = getattr(model, "gb", None)
+        self.basexy = getattr(model, "basexyb", getattr(model, "basexy", None))
+        self.epsilonhat = np.asarray(model.get_residual(), dtype=float).reshape(-1)
+        self.diagnostics = {}
 
-        self.epsilonhat = self.model.get_residual()
-        # print('epsilonhat',self.epsilonhat)
-        # If the model is a directional distance based, set cet to CET_ADDI
-        # if hasattr(self.model, 'gx'):
-        #     self.model.cet = CET_ADDI
-        #     self.y = np.diag(np.tensordot(
-        #         self.model.y, self.model.get_gamma(), axes=([1], [1])))
-        # else:
+    def __log_ratio_residual(self):
+        """Recover one positive fitted coordinate before taking a log ratio.
+
+        Output: r = log(y / q). Input or emission: r = log(q / observed).
+        In either orientation r = a + v - u. This assumes that q estimates
+        the efficient coordinate up to a common positive multiplier.
+        """
+        if getattr(self.model, "distance_type", None) == "radial":
+            raise ValueError("Radial models already supply log residuals; use residual_scale='model'.")
+        if self.is_ddf:
+            if self.model.fun != FUN_PROD:
+                raise NotImplementedError("The log-ratio DDF extension requires FUN_PROD.")
+            active = []
+            for name in ("x", "y", "b"):
+                direction = getattr(self, "g" + name)
+                if direction is not None:
+                    active.extend((name, j) for j in np.flatnonzero(np.asarray(direction) > 0))
+            if len(active) != 1:
+                raise NotImplementedError(
+                    "Log-ratio efficiency requires exactly one active DDF coordinate; "
+                    "joint additive directions need a separate stochastic model."
+                )
+            name, j = active[0]
+            sign = 1 if name == "y" else -1
+            direction = np.asarray(getattr(self, "g" + name), dtype=float)
+            observed = np.asarray(getattr(self.model, name), dtype=float).copy()
+            if self.basexy is not None:
+                # CNLS stores translated coordinates; CQR stores original ones.
+                observed += sign * np.asarray(self.basexy)[:, None] * direction
+            if hasattr(self.model, "get_directional_distance"):
+                distance = np.asarray(self.model.get_directional_distance())
+            else:
+                distance = -np.asarray(self.model.get_residual())
+            observed = observed[:, j]
+            fitted = observed + sign * distance * direction[j]
+        else:
+            name, j = "y", 0
+            sign = 1 if self.model.fun == FUN_PROD else -1
+            observed = np.asarray(self.y, dtype=float).reshape(-1)
+            fitted = np.asarray(self.model.get_frontier(), dtype=float).reshape(-1)
+        if (observed.shape != fitted.shape or not np.isfinite(observed).all()
+                or not np.isfinite(fitted).all() or np.any(observed <= 0)
+                or np.any(fitted <= 0)):
+            raise ValueError("Log-ratio efficiency requires positive finite observed and fitted coordinates.")
+        self.efficiency_coordinate = f"{name}_{j}"
+        self.coordinate_sign = sign
+        self.observed_coordinate, self.fitted_coordinate = observed, fitted
+        return sign * (np.log(observed) - np.log(fitted))
+
+    def __production_residual(self):
+        """Return centered residuals on the scale r = v - u + E[u]."""
+        tools.assert_optimized(self.model.optimization_status)
+        self.epsilonhat = np.asarray(self.model.get_residual(), dtype=float).reshape(-1)
+        residual = (self.__log_ratio_residual() if self.residual_scale == "log_ratio"
+                    else self.epsilonhat.copy())
+        if residual.size < 3 or not np.isfinite(residual).all():
+            raise ValueError("StoNED requires at least three finite residuals.")
+        if self.model.fun == FUN_COST and self.residual_scale == "model":
+            residual = -residual
+        self.production_residual = residual.copy()
+        scale = float(np.std(residual))
+        if scale <= np.finfo(float).eps * max(1.0, float(np.max(np.abs(residual)))):
+            raise ValueError("Residuals are constant; inefficiency cannot be decomposed.")
+        self.residual_mean = float(np.mean(residual))
+        self.location_correction = 0.0
+        if self.residual_location == "estimate":
+            # r = a + v - u; E[r] = a - E[u], so a = mean(r) + E[u].
+            self.location_correction = self.residual_mean
+            return residual - self.location_correction
+        if abs(self.residual_mean) > 1e-5 * scale:
+            raise ValueError(
+                "CNLS residuals are not centered. Check intercept, returns to scale "
+                "and weak-disposability restrictions, or explicitly use "
+                "residual_location='estimate' for the constant-location extension."
+            )
+        return residual
 
     def get_mean_of_inefficiency(self, method=RED_MOM):
+        """Estimate E[u] under the selected error distribution.
+
+        RED_KDE is a kernel minimum-distance extension. It fits the smoothed
+        parametric composite density to a Gaussian KDE of centered residuals.
+        Individual inefficiency still relies on the stated normal noise and
+        half-normal or truncated-normal inefficiency assumptions.
         """
-        Args:
-            method (String, optional): RED_MOM (Method of moments) or RED_QLE (Quassi-likelihood estimation) or RED_KDE (nonparametric KDE conditional mean). Defaults to RED_MOM.
-        """
-        tools.assert_optimized(self.model.optimization_status)
-        if method == RED_MOM:
-            self.__method_of_moment(self.model.get_residual())
-        elif method == RED_QLE:
-            self.__quassi_likelihood(self.model.get_residual())
-        elif method == RED_KDE:
-            self.__gaussian_kernel_estimation(self.model.get_residual())
-        else:
+        if method not in (RED_MOM, RED_QLE, RED_KDE):
             raise ValueError("Undefined estimation technique.")
+
+        residual = self.__production_residual()
+        self.diagnostics = {"method": method, "distribution": self.distribution,
+                            "residual_scale": self.residual_scale,
+                            "residual_mean": self.residual_mean,
+                            "residual_skewness": float(stats.skew(residual, bias=True)),
+                            "residual_location": self.residual_location,
+                            "location_correction": self.location_correction,
+                            "centered_residual_mean": float(np.mean(residual))}
+        if method == RED_MOM:
+            self.__method_of_moment(residual)
+        elif method == RED_QLE:
+            self.__quassi_likelihood(residual)
+        else:
+            self.__kernel_minimum_distance(residual)
+        self.diagnostics["zero_inefficiency"] = bool(self.sigma_u == 0)
+        self.residual_minus = residual - self.mu
+        sign = 1 if self.model.fun == FUN_PROD or self.residual_scale == "log_ratio" else -1
+        self.frontier_shift = sign * (self.location_correction + self.mu)
+        self.diagnostics["frontier_shift"] = self.frontier_shift
+        self.diagnostics["location_estimator"] = (
+            "sample_mean" if self.residual_location == "estimate" else "fixed_zero"
+        )
+        self.lamda = self.sigma_u / self.sigma_v if self.sigma_v > 0 else np.inf
         return self.mu
 
-    def get_technical_inefficiency(self, method=RED_MOM):
+    def __kernel_minimum_distance(self, residual):
+        """Fit f_r * phi_h to KDE(r), with the same smoothing on both sides.
+
+        For r = v - u + E[u], Gaussian kernel smoothing replaces sigma_v by
+        sqrt(sigma_v**2 + h**2) in the density, but not in JLMS prediction.
+        This keeps kernel smoothing variance separate from economic noise.
         """
-        Args:
-            method (String, optional): RED_MOM (Stevenson truncated-normal
-            moment matching), RED_QLE (Stevenson truncated-normal quasi-
-            likelihood), or RED_KDE (nonparametric KDE conditional mean).
+        scale = float(np.std(residual))
+        r = residual / scale
+        bandwidth = (self.kde_bandwidth / scale if self.kde_bandwidth is not None
+                     else 1.06 * np.std(r, ddof=1) * len(r) ** (-1 / 5))
+        lower, upper = float(r.min() - 6 * bandwidth), float(r.max() + 6 * bandwidth)
+        # Resolve the bandwidth on the integration grid, including both tails.
+        grid_size = max(1025, int(np.ceil((upper - lower) / (bandwidth / 8))) + 1)
+        if grid_size > 16385:
+            raise ValueError("kde_bandwidth is too small for stable density integration.")
+        grid = np.linspace(lower, upper, grid_size)
+        empirical = np.zeros_like(grid)
+        for start in range(0, len(r), 256):
+            empirical += stats.norm.pdf(
+                (grid[:, None] - r[None, start:start + 256]) / bandwidth,
+            ).sum(axis=1) / (len(r) * bandwidth)
+        weights = np.full(grid_size, grid[1] - grid[0])
+        weights[[0, -1]] *= 0.5
 
-        Returns firm-level conditional inefficiency u_hat = E[u_i | residual_i].
-        RED_MOM and RED_QLE use the Stevenson truncated-normal JLMS formula.
-        RED_KDE estimates f_u and f_v nonparametrically and computes the same
-        conditional mean by numerical integration, so it no longer applies the
-        Stevenson analytical JLMS formula.
-        """
-        tools.assert_optimized(self.model.optimization_status)
-        if method == RED_KDE:
-            self.get_mean_of_inefficiency(method)
-            self.uhat = self.__kde_conditional_mean_inefficiency()
-            return self.uhat
+        def parameters(theta):
+            su, sv = np.exp(theta[:2])
+            eta = theta[2] if self.distribution == "truncated_normal" else 0.0
+            mu0 = eta * su
+            mean_u = su * stats.truncnorm.mean(-eta, np.inf, loc=eta)
+            return su, sv, mu0, mean_u, eta
 
-        if method in [RED_MOM, RED_QLE]:
-            self.get_mean_of_inefficiency(method)
-            sigma2 = self.sigma_u ** 2 + self.sigma_v ** 2
-            sigmas = self.sigma_u * self.sigma_v / math.sqrt(sigma2)
-            mu_latent = getattr(self, "mu_latent", None)
-            if mu_latent is None:
-                raise ValueError("Stevenson MOM/QLE requires mu_latent.")
-            mus = (mu_latent * (self.sigma_v ** 2)
-                   - self.residual_minus * (self.sigma_u ** 2)) / sigma2
+        def density(theta):
+            su, sv, mu0, mean_u, eta = parameters(theta)
+            smooth_sv = np.hypot(sv, bandwidth)
+            sigma = np.hypot(su, smooth_sv)
+            e = grid - mean_u
+            z = (mu0 * smooth_sv ** 2 - e * su ** 2) / (sigma * su * smooth_sv)
+            log_density = (-np.log(sigma) + stats.norm.logpdf((e + mu0) / sigma)
+                           + stats.norm.logcdf(z) - stats.norm.logcdf(eta))
+            return np.exp(log_density)
 
-            if hasattr(self.model, 'cet'):
-                self.model.cet = self.model.cet
-            else:
-                self.model.cet = CET_ADDI
+        def objective(theta):
+            predicted = density(theta)
+            return float(weights @ (predicted - empirical) ** 2)
 
-            z = mus / sigmas
-            inverse_mills = np.exp(stats.norm.logpdf(z) - stats.norm.logcdf(z))
-            jlms = sigmas * inverse_mills + mus
-            self.uhat = jlms
-            return self.uhat
+        bounds = [(-12, 8), (-12, 8)]
+        if self.distribution == "half_normal":
+            starts = [[np.log(su), np.log(np.sqrt(max(0.05, 1 - (1 - 2 / np.pi) * su ** 2)))]
+                      for su in (0.3, 1.0, 1.5)]
+        else:
+            bounds.append((-8, 12))
+            starts = [[np.log(np.sqrt(0.6 / stats.truncnorm.var(-eta, np.inf))),
+                       np.log(np.sqrt(0.4)), eta] for eta in (-3, 0, 2, 6)]
+        fits = [opt.minimize(objective, start, method="L-BFGS-B", bounds=bounds,
+                             options={"maxiter": 2000, "ftol": 1e-13, "gtol": 1e-8})
+                for start in starts]
+        successful = [fit for fit in fits if fit.success and np.isfinite(fit.fun)]
+        if not successful:
+            raise RuntimeError("Kernel minimum-distance estimation did not converge.")
+        best = min(successful, key=lambda fit: fit.fun)
 
-        raise ValueError("Undefined model parameters.")
+        def zero_inefficiency(log_sv):
+            predicted = stats.norm.pdf(grid, scale=np.hypot(np.exp(log_sv), bandwidth))
+            return float(weights @ (predicted - empirical) ** 2)
 
-    def __jlms_efficiency_from_inefficiency(self, uhat):
-        """Convert JLMS conditional inefficiency into bounded technical efficiency.
-
-        JLMS recovers E[u | residual].  Reported technical efficiency is the
-        monotone bounded transformation exp(-E[u | residual]), so it is always
-        in (0, 1] for nonnegative conditional inefficiency. Tiny negative
-        numerical noise is treated as zero; substantive negative values are
-        reported as NaN and flagged by callers through diagnostic components.
-        """
-        uhat = np.asarray(uhat, dtype=float)
-        tol = 1e-10
-        uhat_eff = np.where((uhat < 0) & (uhat >= -tol), 0.0, uhat)
-        te = np.exp(-uhat_eff)
-        te = np.where(np.isfinite(uhat_eff) & (uhat_eff >= -tol), te, np.nan)
-        return te
-
-    def __standardized_distance_score(self, distance):
-        """Bound a nonnegative directional distance as 1 / (1 + distance)."""
-        distance = np.asarray(distance, dtype=float)
-        tol = 1e-10
-        distance_eff = np.where((distance < 0) & (distance >= -tol), 0.0, distance)
-        score = np.divide(
-            1.0,
-            1.0 + distance_eff,
-            out=np.full_like(distance_eff, np.nan, dtype=float),
-            where=np.isfinite(distance_eff) & (distance_eff >= -tol) & np.isfinite(1.0 + distance_eff) & ((1.0 + distance_eff) > tol),
+        zero = opt.minimize_scalar(zero_inefficiency, bounds=(-12, 8), method="bounded")
+        if zero.success and zero.fun <= best.fun + 1e-10:
+            self.sigma_u, self.sigma_v = 0.0, float(scale * np.exp(zero.x))
+            self.mu_latent, self.mu = 0.0, 0.0
+            self.kernel_objective = float(zero.fun)
+            predicted = stats.norm.pdf(grid, scale=np.hypot(np.exp(zero.x), bandwidth))
+            boundary, zero_boundary = True, True
+        else:
+            su, sv, mu0, mean_u, eta = parameters(best.x)
+            self.sigma_u, self.sigma_v = float(scale * su), float(scale * sv)
+            self.mu_latent, self.mu = float(scale * mu0), float(scale * mean_u)
+            self.kernel_objective = float(best.fun)
+            predicted = density(best.x)
+            boundary = any(min(value - lo, hi - value) < 1e-4
+                           for value, (lo, hi) in zip(best.x, bounds))
+            zero_boundary = False
+        self.diagnostics.update(
+            estimator="kernel_minimum_distance", success=True, boundary=boundary,
+            zero_inefficiency=zero_boundary, kernel="gaussian",
+            bandwidth=float(scale * bandwidth), grid_size=grid_size,
+            standardized_kernel_objective=self.kernel_objective,
+            fitted_mass_on_grid=float(weights @ predicted),
+            distribution_free=False, successful_starts=len(successful),
+            sigma_u=self.sigma_u, sigma_v=self.sigma_v,
+            mu_latent=self.mu_latent, mean_u=self.mu, bounds=bounds,
         )
-        return score
-
-    def __ddf_normalized_efficiency_from_inefficiency(self, uhat):
-        """Convert DDF conditional inefficiency into bounded ratio efficiency.
-
-        DDF ``u_hat`` is a scalar directional distance.  Its physical units
-        depend on the translation anchor (basexy), NOT on any single variable.
-        To form a bounded TE we normalize by the *original* (pre-translation)
-        observed variable in each active direction:
-
-        - gy active: TE_y = y / (y + u_hat * gy)
-        - gx active: TE_x = (x - u_hat * gx) / x
-        - gb active: TE_b = (b - u_hat * gb) / b
-
-        Single-direction case: the corresponding TE has clear economic meaning.
-        Multi-direction case: ``get_technical_efficiency()`` returns TE_binding
-        = min of active component TEs; this is a binding-dimension efficiency,
-        NOT an unambiguous "total TE".  Use
-        ``get_technical_efficiency_components()`` for full per-direction detail.
-
-        Important: model.x / model.y / model.b are *pre-processed* (translated)
-        data that may be near zero.  We recover the original values via the
-        inverse translation:  original = model_data - basexy * direction.
-        """
-        uhat = np.asarray(uhat, dtype=float).reshape(-1)
-        tol = 1e-10
-        uhat_eff = np.where((uhat < 0) & (uhat >= -tol), 0.0, uhat)
-        valid_u = np.isfinite(uhat_eff) & (uhat_eff >= -tol)
-
-        gy = np.asarray(self.gy if self.gy is not None else [], dtype=float)
-        gx = np.asarray(self.gx if self.gx is not None else [], dtype=float)
-        gb = np.asarray(self.gb if self.gb is not None else [], dtype=float)
-
-        # Recover original (pre-translation) data.
-        # assert_CNLSDDFweak1 applies: x_new = x + basexyb*gx, etc.
-        # Inverse: original = model_data - basexyb * direction.
-        base_col = np.asarray(self.basexy, dtype=float).reshape(-1, 1)
-
-        scores = []
-        score_names = []
-
-        if gy.size and np.any(gy > 0):
-            y_pre = np.asarray(self.model.y, dtype=float)
-            if y_pre.ndim == 1:
-                y_pre = y_pre.reshape(-1, 1)
-            y_orig = y_pre + base_col * gy.reshape(1, -1)  # inverse: y_orig = y_pre - (-basexyb*gy) = y_pre + basexyb*gy... 
-            # Actually assert_CNLSDDFweak1 does: y_new = y - basexyb*gy → y_orig = y_new + basexyb*gy
-            # But basexy for CNLSDDFweak is basexyb; need to check sign.
-            # From tools.py: y = y - basexy*gy → y_orig = y_pre + basexy*gy
-            # However basexy might be basexyb (negative for gb). Let's just use abs basexy consistently.
-            # Actually the translation in assert_CNLSDDFweak1 is:
-            #   y_new = y - basexyb * gy
-            # So: y_orig = y_new + basexyb * gy
-            y_orig = y_pre + base_col * gy.reshape(1, -1)
-            for idx, direction_value in enumerate(gy):
-                if direction_value > 0:
-                    observed = y_orig[:, idx]
-                    denom = observed + uhat_eff * direction_value
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        score = np.divide(
-                            observed, denom,
-                            out=np.full_like(uhat_eff, np.nan, dtype=float),
-                            where=valid_u & (observed > tol) & (denom > tol),
-                        )
-                    scores.append(np.clip(score, 0.0, 1.0))
-                    score_names.append(f"TE_y_{idx}")
-
-        if gx.size and np.any(gx > 0):
-            x_pre = np.asarray(self.model.x, dtype=float)
-            if x_pre.ndim == 1:
-                x_pre = x_pre.reshape(-1, 1)
-            # assert_CNLSDDFweak1: x_new = x + basexyb*gx → x_orig = x_new - basexyb*gx
-            x_orig = x_pre - base_col * gx.reshape(1, -1)
-            for idx, direction_value in enumerate(gx):
-                if direction_value > 0:
-                    observed = x_orig[:, idx]
-                    projected = observed - uhat_eff * direction_value
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        score = np.divide(
-                            projected, observed,
-                            out=np.full_like(uhat_eff, np.nan, dtype=float),
-                            where=valid_u & (observed > tol) & np.isfinite(projected),
-                        )
-                    scores.append(np.clip(score, 0.0, 1.0))
-                    score_names.append(f"TE_x_{idx}")
-
-        if gb.size and np.any(gb > 0):
-            if not hasattr(self.model, "b"):
-                raise ValueError("Undesirable-output direction gb requires model.b.")
-            b_pre = np.asarray(self.model.b, dtype=float)
-            if b_pre.ndim == 1:
-                b_pre = b_pre.reshape(-1, 1)
-            # assert_CNLSDDFweak1: b_new = b + basexyb*gb → b_orig = b_new - basexyb*gb
-            b_orig = b_pre - base_col * gb.reshape(1, -1)
-            for idx, direction_value in enumerate(gb):
-                if direction_value > 0:
-                    observed = b_orig[:, idx]
-                    projected = observed - uhat_eff * direction_value
-                    with np.errstate(divide="ignore", invalid="ignore"):
-                        score = np.divide(
-                            projected, observed,
-                            out=np.full_like(uhat_eff, np.nan, dtype=float),
-                            where=valid_u & (observed > tol) & np.isfinite(projected),
-                        )
-                    scores.append(np.clip(score, 0.0, 1.0))
-                    score_names.append(f"TE_b_{idx}")
-
-        if not scores:
-            return self.__jlms_efficiency_from_inefficiency(uhat_eff)
-
-        # Store per-direction scores for components()
-        self._ddf_te_scores = scores
-        self._ddf_te_score_names = score_names
-
-        score_matrix = np.column_stack(scores)
-        with np.errstate(all="ignore"):
-            te = np.nanmin(score_matrix, axis=1)
-        te = np.where(np.isfinite(te), te, np.nan)
-        return te
-
-    def __efficiency_from_inefficiency(self, uhat):
-        """Dispatch to DDF normalized ratio TE or standard JLMS exp(-u_hat)."""
-        if self.context.is_ddf:
-            return self.__ddf_normalized_efficiency_from_inefficiency(uhat)
-        return self.__jlms_efficiency_from_inefficiency(uhat)
-
-    def __active_direction_label(self):
-        """Return a compact label for active DDF direction groups."""
-        gy = np.asarray(self.gy if self.gy is not None else [], dtype=float)
-        gx = np.asarray(self.gx if self.gx is not None else [], dtype=float)
-        gb = np.asarray(self.gb if self.gb is not None else [], dtype=float)
-        active_groups = []
-        if gy.size and np.any(gy > 0):
-            active_groups.append("gy")
-        if gx.size and np.any(gx > 0):
-            active_groups.append("gx")
-        if gb.size and np.any(gb > 0):
-            active_groups.append("gb")
-        return "+".join(active_groups) if active_groups else ""
-
-    def get_technical_efficiency_components(self, method=RED_MOM):
-        """Return JLMS efficiency and distance components for any StoNED model.
-
-        Columns:
-        - residual: model residual used by JLMS;
-        - u_hat: conditional inefficiency, u_hat = E(u_i | epsilon_i);
-        - directional_distance: distance-style inefficiency score, equal to
-          u_hat in the normalized JLMS/DDF scale;
-        - standardized_directional_distance_score: 1 / (1 + directional_distance);
-        - TE: for DDF models, a real-variable-normalized direction ratio;
-          otherwise JLMS technical efficiency exp(-u_hat).
-        """
-        tools.assert_optimized(self.model.optimization_status)
-
-        u_hat = self.get_technical_inefficiency(method)
-        directional_distance = np.asarray(u_hat, dtype=float)
-        distance_score = self.__standardized_distance_score(directional_distance)
-        te = self.__efficiency_from_inefficiency(u_hat)
-
-        self.uhat = np.asarray(u_hat, dtype=float)
-        self.directional_distance = directional_distance
-        self.standardized_directional_distance_score = distance_score
-        self.TE = te
-
-        return pd.DataFrame({
-            "direction": self.__active_direction_label(),
-            "residual": np.asarray(self.epsilonhat, dtype=float),
-            "u_hat": self.uhat,
-            "directional_distance": directional_distance,
-            "standardized_directional_distance_score": distance_score,
-            "TE": te,
-        })
-
-    def get_technical_efficiency_all(self, method=RED_MOM):
-        """Return JLMS efficiency and DDF distance components."""
-        return self.get_technical_efficiency_components(method)
-
-    def get_technical_efficiency(self, method=RED_MOM):
-        """Return bounded TE: DDF normalized ratio or JLMS exp(-u_hat)."""
-        tools.assert_optimized(self.model.optimization_status)
-        self.uhat = self.get_technical_inefficiency(method)
-        self.TE = self.__efficiency_from_inefficiency(self.uhat)
-        return self.TE
+        if boundary:
+            warnings.warn("Kernel minimum-distance estimation reached a boundary; "
+                          "inspect the distribution assumption and diagnostics.",
+                          RuntimeWarning, stacklevel=3)
 
     def __method_of_moment(self, residual):
-        """Stevenson truncated-normal method of moments.
-
-        The CNLS residual is r = v - u + E[u].  With Stevenson inefficiency
-        u ~ N(mu_latent, sigma_u^2) truncated at zero, RED_MOM matches the
-        second, third, and fourth cumulants of r.  This generalizes the old
-        half-normal MOM; the half-normal case is the special case
-        mu_latent = 0.
-        """
-        residual = np.asarray(residual, dtype=float)
-        residual = residual[np.isfinite(residual)]
-        if residual.size == 0:
-            raise ValueError("Residuals must contain at least one finite value.")
+        """Match central moments; sigma_u is the pre-truncation scale."""
+        if self.distribution == "truncated_normal":
+            self.__truncated_normal_mom(residual)
+            return
 
         centered = residual - np.mean(residual)
-        M2_mean = float(np.mean(centered ** 2))
-        M3_mean = float(np.mean(centered ** 3))
-        M4_mean = float(np.mean(centered ** 4))
-        K4_mean = M4_mean - 3 * M2_mean ** 2
+        m2 = float(np.mean(centered ** 2))
+        m3 = float(np.mean(centered ** 3))
+        self.mu_latent = 0.0
+        if m3 >= 0:
+            self.sigma_u, self.sigma_v, self.mu = 0.0, np.sqrt(m2), 0.0
+            self.diagnostics.update(success=True, boundary=True, wrong_skewness=True)
+            warnings.warn("Residual skewness does not support half-normal inefficiency; "
+                          "MOM returns the zero-inefficiency boundary.", RuntimeWarning,
+                          stacklevel=3)
+            return
 
-        if self.model.fun == FUN_PROD:
-            sign = -1.0
-            if M3_mean > max(1e-10, 1e-8 * M2_mean ** 1.5):
-                raise ValueError("Production residual skewness is incompatible with nonnegative inefficiency.")
-        elif self.model.fun == FUN_COST:
-            sign = 1.0
-            if M3_mean < -max(1e-10, 1e-8 * M2_mean ** 1.5):
-                raise ValueError("Cost residual skewness is incompatible with nonnegative inefficiency.")
-        else:
-            raise ValueError("Undefined model parameters.")
-
-        def __std_trunc_cumulants(eta):
-            """Cumulants of Z | Z >= -eta for standard normal Z."""
-            a = -eta
-            q = stats.norm.cdf(eta)
-            if q <= 1e-14 or not np.isfinite(q):
-                return None
-            phi_a = stats.norm.pdf(a)
-            I0 = q
-            I1 = phi_a
-            I2 = a * phi_a + I0
-            I3 = (a ** 2) * phi_a + 2 * I1
-            I4 = (a ** 3) * phi_a + 3 * I2
-            raw1 = I1 / I0
-            raw2 = I2 / I0
-            raw3 = I3 / I0
-            raw4 = I4 / I0
-            c2 = raw2 - raw1 ** 2
-            c3 = raw3 - 3 * raw1 * raw2 + 2 * raw1 ** 3
-            c4_central = raw4 - 4 * raw1 * raw3 + 6 * raw1 ** 2 * raw2 - 3 * raw1 ** 4
-            k4 = c4_central - 3 * c2 ** 2
-            if c2 <= 0 or c3 <= 0 or not np.all(np.isfinite([c2, c3, k4])):
-                return None
-            return c2, c3, k4
-
-        scale2 = max(abs(M2_mean), 1e-8)
-        scale3 = max(abs(M3_mean), 1e-8, 1e-6 * scale2 ** 1.5)
-        scale4 = max(abs(K4_mean), 1e-8, 1e-6 * scale2 ** 2)
-
-        half_denom = math.sqrt(2 / math.pi) * (1 - 4 / math.pi)
-        if self.model.fun == FUN_PROD and M3_mean < 0:
-            sigma_u0 = max((M3_mean / half_denom) ** (1 / 3), 1e-6)
-        elif self.model.fun == FUN_COST and M3_mean > 0:
-            sigma_u0 = max((-M3_mean / half_denom) ** (1 / 3), 1e-6)
-        else:
-            sigma_u0 = max(math.sqrt(M2_mean / 2), 1e-6)
-        sigma_v0 = max(math.sqrt(max(M2_mean - ((math.pi - 2) / math.pi) * sigma_u0 ** 2, 1e-8)), 1e-6)
-
-        def __moment_objective(params):
-            eta, log_sigma_u, log_sigma_v = params
-            sigma_u = np.exp(log_sigma_u)
-            sigma_v = np.exp(log_sigma_v)
-            cumulants = __std_trunc_cumulants(eta)
-            if cumulants is None:
-                return 1e30
-            c2, c3, c4 = cumulants
-            pred2 = sigma_u ** 2 * c2 + sigma_v ** 2
-            pred3 = sign * sigma_u ** 3 * c3
-            pred4 = sigma_u ** 4 * c4
-            errors = np.array([
-                (pred2 - M2_mean) / scale2,
-                (pred3 - M3_mean) / scale3,
-                (pred4 - K4_mean) / scale4,
-            ])
-            if not np.all(np.isfinite(errors)):
-                return 1e30
-            return float(np.sum(errors ** 2))
-
-        starts = []
-        for eta0 in [-4.0, -2.0, 0.0, 1.0, 2.0, 4.0]:
-            starts.append(np.array([eta0, np.log(sigma_u0), np.log(sigma_v0)]))
-            starts.append(np.array([eta0, np.log(max(math.sqrt(M2_mean), 1e-6)), np.log(max(math.sqrt(M2_mean / 2), 1e-6))]))
-        bounds = [(-8, 8), (-20, 20), (-20, 20)]
-        results = [
-            opt.minimize(__moment_objective, start, method="L-BFGS-B", bounds=bounds)
-            for start in starts
-        ]
-        best = min(results, key=lambda item: item.fun if np.isfinite(item.fun) else np.inf)
-        if (not best.success) or (not np.isfinite(best.fun)):
-            raise RuntimeError(f"Stevenson truncated-normal MOM failed: {best.message}")
-
-        eta, log_sigma_u, log_sigma_v = best.x
-        self.sigma_u = float(np.exp(log_sigma_u))
-        self.sigma_v = float(np.exp(log_sigma_v))
-        self.mu_latent = float(eta * self.sigma_u)
-        z = self.mu_latent / self.sigma_u
-        self.mu = float(self.mu_latent + self.sigma_u * np.exp(stats.norm.logpdf(z) - stats.norm.logcdf(z)))
-        self.lamda = self.sigma_u / self.sigma_v
-        self.moment_objective = float(best.fun)
-
-        if self.model.fun == FUN_PROD:
-            self.residual_minus = residual - self.mu
-        elif self.model.fun == FUN_COST:
-            self.residual_minus = -residual - self.mu
+        self.sigma_u = float(np.cbrt(m3 / (np.sqrt(2 / np.pi) * (1 - 4 / np.pi))))
+        noise_variance = m2 - (1 - 2 / np.pi) * self.sigma_u ** 2
+        if noise_variance < -1e-10 * m2:
+            raise ValueError("MOM implies negative noise variance; use QLE or reconsider the model.")
+        self.sigma_v = float(np.sqrt(max(0.0, noise_variance)))
+        self.mu = float(self.sigma_u * np.sqrt(2 / np.pi))
+        self.diagnostics.update(success=True, boundary=self.sigma_v == 0)
 
     def __quassi_likelihood(self, residual):
-        residual = np.asarray(residual, dtype=float)
+        """Half-normal concentrated QLE; an explicit option allows truncation."""
+        if self.distribution == "truncated_normal":
+            self.__truncated_normal_qle(residual)
+            return
 
-        if self.model.fun == FUN_PROD:
-            eps_observed = residual
-        elif self.model.fun == FUN_COST:
-            eps_observed = -residual
+        scale = float(np.std(residual))
+        r = residual / scale
+        m2 = float(np.mean(r ** 2))
+
+        def parameters(lamda):
+            sigma = np.sqrt(m2 / (1 - 2 * lamda ** 2 / (np.pi * (1 + lamda ** 2))))
+            sigma_v = sigma / np.sqrt(1 + lamda ** 2)
+            sigma_u = lamda * sigma_v
+            return sigma, sigma_u, sigma_v
+
+        def negative_loglik(log_lamda):
+            lamda = np.exp(log_lamda)
+            sigma, sigma_u, sigma_v = parameters(lamda)
+            e = r - sigma_u * np.sqrt(2 / np.pi)
+            return float(np.sum(np.log(sigma) - stats.norm.logpdf(e / sigma)
+                                - stats.norm.logcdf(-e * lamda / sigma) - np.log(2)))
+
+        # Search a grid first, then refine each local minimum in log(lambda).
+        grid = np.linspace(-12, 12, 97)
+        values = np.array([negative_loglik(t) for t in grid])
+        candidates = [(values[0], grid[0]), (values[-1], grid[-1])]
+        for i in range(1, len(grid) - 1):
+            if values[i] <= values[i - 1] and values[i] <= values[i + 1]:
+                result = opt.minimize_scalar(negative_loglik,
+                                             bounds=(grid[i - 1], grid[i + 1]),
+                                             method="bounded")
+                if result.success and np.isfinite(result.fun):
+                    candidates.append((float(result.fun), float(result.x)))
+        best_value, best_log_lamda = min(candidates)
+        zero_value = float(np.sum(-stats.norm.logpdf(r, scale=np.sqrt(m2))))
+        # Compare average log likelihoods at a numerical tolerance, not a
+        # significance threshold. Near-normal fits can otherwise appear to
+        # identify very different inefficiency means through rounding alone.
+        likelihood_gain = float(zero_value - best_value)
+        likelihood_tolerance = 1e-8 * max(len(r), abs(zero_value))
+        if likelihood_gain <= likelihood_tolerance:
+            self.sigma_u, self.sigma_v = 0.0, scale * np.sqrt(m2)
+            best_value, boundary = zero_value, True
         else:
-            raise ValueError("Undefined model parameters.")
+            sigma, sigma_u, sigma_v = parameters(np.exp(best_log_lamda))
+            self.sigma_u, self.sigma_v = scale * sigma_u, scale * sigma_v
+            boundary = abs(best_log_lamda) >= 12 - 1e-4
+        self.mu_latent = 0.0
+        self.mu = float(self.sigma_u * np.sqrt(2 / np.pi))
+        self.log_likelihood = -best_value - len(r) * np.log(scale)
+        self.diagnostics.update(success=True, boundary=boundary,
+                                log_likelihood=self.log_likelihood,
+                                zero_inefficiency=bool(self.sigma_u == 0),
+                                log_likelihood_gain=likelihood_gain,
+                                log_likelihood_tolerance=likelihood_tolerance)
+        if boundary:
+            warnings.warn("Half-normal QLE reached a boundary; inspect diagnostics before "
+                          "interpreting efficiencies.", RuntimeWarning, stacklevel=3)
 
-        eps_observed = eps_observed[np.isfinite(eps_observed)]
-        if eps_observed.size == 0:
-            raise ValueError("Residuals must contain at least one finite value.")
+    def __truncated_normal_qle(self, residual):
+        """Estimate latent mean and two scales on standardized residuals."""
+        scale = float(np.std(residual))
+        r = residual / scale
 
-        eps_std = max(float(np.std(eps_observed, ddof=0)), 1e-8)
+        def negative_loglik(parameters):
+            log_su, log_sv, eta = parameters
+            su, sv = np.exp(log_su), np.exp(log_sv)
+            mu0 = eta * su
+            mean_u = su * stats.truncnorm.mean(-eta, np.inf, loc=eta)
+            sigma = np.hypot(su, sv)
+            e = r - mean_u
+            z = (mu0 * sv ** 2 - e * su ** 2) / (sigma * su * sv)
+            log_density = (-np.log(sigma) + stats.norm.logpdf((e + mu0) / sigma)
+                           + stats.norm.logcdf(z) - stats.norm.logcdf(eta))
+            return -float(np.sum(log_density)) if np.isfinite(log_density).all() else np.inf
 
-        def __truncated_normal_mean(mu_latent, sigma_u):
-            z = mu_latent / sigma_u
-            inverse_mills = np.exp(stats.norm.logpdf(z) - stats.norm.logcdf(z))
-            return mu_latent + sigma_u * inverse_mills
-
-        def __truncated_normal_loglik(params, eps):
-            """Negative log likelihood for Stevenson truncated-normal SFA.
-
-            Important residual convention:
-            ``eps`` is the CNLS residual r = v - u + E[u], not the raw
-            composite error e = v - u.  The likelihood below first converts
-            r to the raw composite-error scale by ``centered_eps = r - E[u]``.
-            If a caller already has raw e = v - u, it must use the same density
-            without this centering step.
-
-            Stevenson's inefficiency term is
-            u ~ N(mu_latent, sigma_u^2) truncated at zero, where ``mu_latent``
-            is the pre-truncation mean and ``self.mu`` stores E[u].
-            """
-            log_sigma_u, log_sigma_v, mu_latent = params
-            sigma_u = np.exp(log_sigma_u)
-            sigma_v = np.exp(log_sigma_v)
-            sigma = np.sqrt(sigma_u ** 2 + sigma_v ** 2)
-            mean_u = __truncated_normal_mean(mu_latent, sigma_u)
-            # Convert CNLS residual r = v - u + E[u] to raw e = v - u.
-            centered_eps = eps - mean_u
-
-            log_denominator = stats.norm.logcdf(mu_latent / sigma_u)
-            z_density = (centered_eps + mu_latent) / sigma
-            z_trunc = (
-                mu_latent * sigma_v ** 2 - centered_eps * sigma_u ** 2
-            ) / (sigma * sigma_u * sigma_v)
-
-            log_likelihood = (
-                -np.log(sigma)
-                + stats.norm.logpdf(z_density)
-                + stats.norm.logcdf(z_trunc)
-                - log_denominator
-            )
-            if not np.all(np.isfinite(log_likelihood)):
-                return np.inf
-            return -float(np.sum(log_likelihood))
-
-        starts = [
-            np.array([np.log(eps_std / 2), np.log(eps_std / 2), 0.0]),
-            np.array([np.log(eps_std / 2), np.log(eps_std / 2), eps_std / 2]),
-            np.array([np.log(eps_std / 2), np.log(eps_std / 2), -eps_std / 2]),
-            np.array([np.log(eps_std), np.log(eps_std / 2), 0.0]),
-            np.array([np.log(eps_std / 2), np.log(eps_std), 0.0]),
-        ]
-        # Put a very wide, scale-aware bound on the latent mean.  This preserves
-        # Stevenson truncated-normal QLE while avoiding unbounded line-search
-        # failures on nearly deterministic residual vectors.
-        mu_bound = max(20.0 * eps_std, 1.0)
-        bounds = [(-20, 20), (-20, 20), (-mu_bound, mu_bound)]
-
+        bounds = [(-12, 8), (-12, 8), (-8, 12)]
         results = []
-        for start in starts:
-            results.append(opt.minimize(
-                __truncated_normal_loglik,
-                start,
-                args=(eps_observed,),
-                method="L-BFGS-B",
-                bounds=bounds,
-                options={"maxiter": 2000, "ftol": 1e-10},
-            ))
-
+        for eta in (-4, 0, 2, 6):
+            results.append(opt.minimize(negative_loglik, [0, -1, eta],
+                                        method="L-BFGS-B", bounds=bounds,
+                                        options={"maxiter": 2000, "ftol": 1e-12}))
         successful = [item for item in results if item.success and np.isfinite(item.fun)]
         if not successful:
-            # L-BFGS-B can stop with ABNORMAL_TERMINATION_IN_LNSRCH even when
-            # the likelihood is finite but numerically flat.  Powell is slower
-            # but derivative-free and bounded, making it a robust fallback for
-            # small residual vectors used by CQER/CER examples.
-            finite_candidates = [item for item in results if np.isfinite(item.fun)]
-            powell_starts = [item.x for item in finite_candidates] or starts
-            for start in powell_starts:
-                results.append(opt.minimize(
-                    __truncated_normal_loglik,
-                    start,
-                    args=(eps_observed,),
-                    method="Powell",
-                    bounds=bounds,
-                    options={"maxiter": 5000, "xtol": 1e-8, "ftol": 1e-8},
-                ))
-            successful = [item for item in results if item.success and np.isfinite(item.fun)]
+            raise RuntimeError("Truncated-normal QLE did not converge.")
+        best = min(successful, key=lambda item: item.fun)
+        zero_value = -float(np.sum(stats.norm.logpdf(r, scale=np.std(r))))
+        likelihood_gain = float(zero_value - best.fun)
+        likelihood_tolerance = 1e-8 * max(len(r), abs(zero_value))
+        self.diagnostics.update(log_likelihood_gain=likelihood_gain,
+                                log_likelihood_tolerance=likelihood_tolerance)
+        if likelihood_gain <= likelihood_tolerance:
+            numerical_tie = abs(likelihood_gain) <= likelihood_tolerance
+            reason = "numerical_likelihood_tie" if numerical_tie else "zero_inefficiency_selected"
+            self.sigma_u, self.sigma_v = 0.0, float(scale * np.std(r))
+            self.mu_latent, self.mu = 0.0, 0.0
+            self.log_likelihood = -zero_value - len(r) * np.log(scale)
+            self.diagnostics.update(success=True, boundary=True, zero_inefficiency=True,
+                                    log_likelihood=self.log_likelihood,
+                                    boundary_reason=reason)
+            warnings.warn("Truncated-normal QLE selects the zero-inefficiency boundary; "
+                          "the sample does not support an efficiency ranking.",
+                          RuntimeWarning, stacklevel=3)
+            return
+        log_su, log_sv, eta = best.x
+        self.sigma_u, self.sigma_v = scale * np.exp(log_su), scale * np.exp(log_sv)
+        self.mu_latent = float(eta * self.sigma_u)
+        self.mu = float(self.sigma_u * stats.truncnorm.mean(-eta, np.inf, loc=eta))
+        self.log_likelihood = -float(best.fun) - len(r) * np.log(scale)
+        boundary = any(min(value - lo, hi - value) < 1e-4
+                       for value, (lo, hi) in zip(best.x, bounds))
+        self.diagnostics.update(success=True, boundary=boundary,
+                                log_likelihood=self.log_likelihood,
+                                standardized_parameters=best.x.tolist(), bounds=bounds)
+        if boundary:
+            warnings.warn("Truncated-normal QLE reached a parameter bound; the inefficiency "
+                          "level may be weakly identified.", RuntimeWarning, stacklevel=3)
 
-        finite_results = [item for item in results if np.isfinite(item.fun)]
-        candidates = successful if successful else finite_results
-        if not candidates:
-            message = results[0].message if results else "no optimizer result"
-            raise RuntimeError(f"Stevenson truncated-normal QLE failed: {message}")
+    def __truncated_normal_mom(self, residual):
+        """Extension matching the second through fourth cumulants."""
+        scale = float(np.std(residual))
+        r = (residual - np.mean(residual)) / scale
+        target = np.array([1.0, np.mean(r ** 3), np.mean(r ** 4) - 3])
+        if target[1] >= 0:
+            self.diagnostics.update(success=False, wrong_skewness=True,
+                                    failure_reason="wrong_skewness")
+            raise ValueError("Truncated-normal MOM requires negative production residual skewness.")
 
-        best = min(candidates, key=lambda item: item.fun)
+        def objective(parameters):
+            log_su, log_sv, eta = parameters
+            su, sv = np.exp(log_su), np.exp(log_sv)
+            variance, skewness, kurtosis = stats.truncnorm.stats(-eta, np.inf, moments="vsk")
+            predicted = np.array([su ** 2 * variance + sv ** 2,
+                                  -su ** 3 * skewness * variance ** 1.5,
+                                  su ** 4 * kurtosis * variance ** 2])
+            return float(np.sum((predicted - target) ** 2))
 
-        log_sigma_u, log_sigma_v, mu_latent = best.x
-        self.sigma_u = float(np.exp(log_sigma_u))
-        self.sigma_v = float(np.exp(log_sigma_v))
-        self.mu_latent = float(mu_latent)
-        self.mu = float(__truncated_normal_mean(self.mu_latent, self.sigma_u))
-        self.lamda = self.sigma_u / self.sigma_v
-        self.log_likelihood = -float(best.fun)
+        bounds = [(-12, 8), (-12, 8), (-6, 8)]
+        results = [opt.minimize(objective, [0, -1, eta], method="L-BFGS-B",
+                                bounds=bounds, options={"maxiter": 2000, "ftol": 1e-12})
+                   for eta in (-3, 0, 2, 5)]
+        successful = [item for item in results if item.success and np.isfinite(item.fun)]
+        if not successful:
+            raise RuntimeError("Truncated-normal MOM did not converge.")
+        best = min(successful, key=lambda item: item.fun)
+        log_su, log_sv, eta = best.x
+        self.sigma_u, self.sigma_v = scale * np.exp(log_su), scale * np.exp(log_sv)
+        self.mu_latent = float(eta * self.sigma_u)
+        self.mu = float(self.sigma_u * stats.truncnorm.mean(-eta, np.inf, loc=eta))
+        self.moment_objective = float(best.fun)
+        boundary = any(min(value - lo, hi - value) < 1e-4
+                       for value, (lo, hi) in zip(best.x, bounds))
+        self.diagnostics.update(success=True, boundary=boundary,
+                                moment_objective=self.moment_objective)
+        if boundary or best.fun > 1e-4:
+            warnings.warn("Truncated-normal MOM has a boundary or moment mismatch; "
+                          "inspect diagnostics.", RuntimeWarning, stacklevel=3)
 
-        if self.model.fun == FUN_PROD:
-            self.residual_minus = residual - self.mu
-        elif self.model.fun == FUN_COST:
-            self.residual_minus = -residual - self.mu
+    def get_technical_inefficiency(self, method=RED_MOM):
+        """Return JLMS E[u | e], using the centered-to-frontier residual shift."""
+        self.get_mean_of_inefficiency(method)
+        if self.sigma_u == 0:
+            self.uhat = np.zeros_like(self.residual_minus)
+        elif self.sigma_v == 0:
+            if np.any(self.residual_minus > 1e-8 * self.sigma_u):
+                raise ValueError("Zero-noise fit has observations outside its one-sided support.")
+            self.uhat = np.maximum(-self.residual_minus, 0)
+        else:
+            sigma2 = self.sigma_u ** 2 + self.sigma_v ** 2
+            self.sigma_star = self.sigma_u * self.sigma_v / np.sqrt(sigma2)
+            self.mu_star = (self.mu_latent * self.sigma_v ** 2
+                            - self.residual_minus * self.sigma_u ** 2) / sigma2
+            z = self.mu_star / self.sigma_star
+            self.uhat = np.asarray(stats.truncnorm.mean(-z, np.inf, loc=self.mu_star,
+                                                        scale=self.sigma_star))
+        return self.uhat
 
-    def __kde_oriented_residual(self, residual):
-        """Orient CNLS residuals to eps_obs = v - u + E[u]."""
-        residual = np.asarray(residual, dtype=float)
-        if self.model.fun == FUN_PROD:
-            return residual
-        if self.model.fun == FUN_COST:
-            return -residual
-        raise ValueError("Undefined model parameters.")
+    def __denoised_ratio(self, coordinate, observed, fitted, frontier, noise_free, sign):
+        """Save physical coordinates and exclude infeasible ratios without clipping."""
+        numerator, denominator = ((noise_free, frontier) if sign == 1
+                                  else (frontier, noise_free))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            raw = numerator / denominator
+        valid = (np.isfinite(frontier) & np.isfinite(noise_free)
+                 & (numerator >= 0) & (denominator > 0)
+                 & np.isfinite(raw) & (raw >= 0) & (raw <= 1))
+        ratio = np.where(valid, raw, np.nan)
+        self.efficiency_components.update({
+            f"observed_{coordinate}": observed,
+            f"fitted_{coordinate}": fitted,
+            f"frontier_{coordinate}": frontier,
+            f"noise_free_{coordinate}": noise_free,
+            f"conditional_noise_{coordinate}": observed - noise_free,
+            f"TE_raw_{coordinate}": raw,
+            f"TE_{coordinate}": ratio,
+            f"valid_{coordinate}": valid,
+        })
+        return ratio
 
-    def __safe_gaussian_kde(self, sample):
-        """Build a Gaussian KDE; add deterministic jitter only for degenerate samples."""
-        sample = np.asarray(sample, dtype=float).reshape(-1)
-        sample = sample[np.isfinite(sample)]
-        if sample.size < 2:
-            return None
-        std = float(np.std(sample, ddof=1)) if sample.size > 1 else 0.0
-        if std <= 1e-12:
-            spread = max(abs(float(sample[0])), 1.0) * 1e-6
-            sample = sample + np.linspace(-spread, spread, sample.size)
-        return stats.gaussian_kde(sample)
+    def __ddf_efficiency(self, uhat):
+        """Denoise along (-gx, +gy, -gb), then compare with the shifted frontier.
 
-    def __kde_reflected_u_pdf(self, kde_u, u_grid):
-        """Boundary-corrected KDE for u >= 0 using reflection at zero."""
-        if kde_u is None:
-            return np.zeros_like(u_grid, dtype=float)
-        density = kde_u(u_grid) + kde_u(-u_grid)
-        return np.where(np.isfinite(density) & (density > 0), density, 0.0)
-
-    def __kde_initial_inefficiency_sample(self, eps_observed):
-        """Construct a nonnegative one-sided inefficiency seed for KDE.
-
-        The seed estimates f_u and f_v nonparametrically.  The returned
-        firm-level u_hat is not this seed; it is the numerical conditional
-        mean E[u|eps].
+        e = r - shift = v - u, d_frontier = -e, v_hat = e + u_hat.
+        This assumes a scalar directional noise; it does not identify separate
+        measurement errors for each coordinate. The minimum is a chosen summary.
         """
-        eps_observed = np.asarray(eps_observed, dtype=float).reshape(-1)
-        finite = eps_observed[np.isfinite(eps_observed)]
-        if finite.size < 3:
-            raise ValueError("RED_KDE requires at least three finite residuals.")
-        eps_std = max(float(np.std(finite, ddof=1)), 1e-8)
-        frontier = float(np.quantile(finite, 0.95))
-        u_seed = np.maximum(frontier - finite, 0.0)
-        if np.std(u_seed, ddof=1) <= 1e-12 or np.mean(u_seed) <= 1e-12:
-            frontier = float(np.max(finite))
-            u_seed = np.maximum(frontier - finite, 0.0)
-        if np.std(u_seed, ddof=1) <= 1e-12:
-            ranks = stats.rankdata(-finite, method="average") / finite.size
-            u_seed = eps_std * np.maximum(ranks - np.min(ranks), 0.0)
-        return u_seed
+        if self.model.fun != FUN_PROD:
+            raise NotImplementedError("Additive DDF denoising requires FUN_PROD.")
+        e = self.residual_minus
+        self.efficiency_components["frontier_distance"] = -e
+        self.efficiency_components["conditional_directional_noise"] = e + uhat
+        scores = []
+        for name, direction, sign in (("x", self.gx, -1), ("y", self.gy, 1),
+                                      ("b", self.gb, -1)):
+            if direction is None or not np.any(np.asarray(direction) > 0):
+                continue
+            g = np.asarray(direction, dtype=float)
+            data = np.asarray(getattr(self.model, name), dtype=float)
+            if data.ndim == 1:
+                data = data[:, None]
+            observed = data.copy()
+            if self.basexy is not None:
+                # CNLS stores translated coordinates; CQR stores original ones.
+                base = np.asarray(self.basexy, dtype=float).reshape(-1, 1)
+                observed += sign * base * g
+            for j in np.flatnonzero(g > 0):
+                fitted = observed[:, j] - sign * self.epsilonhat * g[j]
+                frontier = observed[:, j] - sign * e * g[j]
+                noise_free = frontier - sign * uhat * g[j]
+                ratio = self.__denoised_ratio(f"{name}_{j}", observed[:, j], fitted,
+                                               frontier, noise_free, sign)
+                scores.append(ratio)
+        if not scores:
+            raise ValueError("A DDF efficiency ratio requires at least one active direction.")
+        return np.min(np.column_stack(scores), axis=1)
 
-    def __kde_conditional_mean_inefficiency(self):
-        """Compute RED_KDE u_hat = E[u | eps] by numerical integration.
+    def __efficiency_from_inefficiency(self, uhat):
+        self.efficiency_components = {}
+        if self.residual_scale == "log_ratio":
+            efficiency = np.exp(-uhat)
+        elif self.is_ddf:
+            efficiency = self.__ddf_efficiency(uhat)
+        elif self.cet == CET_MULT:
+            efficiency = np.exp(-uhat)
+        elif self.cet == CET_ADDI:
+            observed = np.asarray(self.y, dtype=float).reshape(-1)
+            if len(observed) != len(uhat) or not np.isfinite(observed).all():
+                raise ValueError("Additive efficiency requires one finite observed output per DMU.")
+            sign = 1 if self.model.fun == FUN_PROD else -1
+            fitted = observed - self.epsilonhat
+            frontier = fitted + self.frontier_shift
+            noise_free = frontier - sign * uhat
+            efficiency = self.__denoised_ratio("y_0", observed, fitted, frontier, noise_free, sign)
+        else:
+            raise ValueError("Undefined composite error type.")
+        if self.efficiency_components:
+            frontiers = [v for k, v in self.efficiency_components.items()
+                         if k.startswith("frontier_") and k != "frontier_distance"]
+            clean = [v for k, v in self.efficiency_components.items() if k.startswith("noise_free_")]
+            self.efficiency_components["negative_frontier"] = np.any(np.column_stack(frontiers) < 0, axis=1)
+            self.efficiency_components["negative_noise_free"] = np.any(np.column_stack(clean) < 0, axis=1)
+            self.efficiency_components["efficiency_valid"] = np.isfinite(efficiency)
+            self.diagnostics.update(
+                efficiency_model="additive_directional" if self.is_ddf else "additive",
+                efficiency_kind="denoised_ratio", no_clipping=True,
+                invalid_efficiency_count=int(np.sum(~np.isfinite(efficiency))),
+                negative_frontier_count=int(np.sum(self.efficiency_components["negative_frontier"])),
+                negative_noise_free_count=int(np.sum(self.efficiency_components["negative_noise_free"])),
+            )
+            if self.is_ddf:
+                self.diagnostics.update(scalar_directional_noise_assumed=True,
+                                        aggregation="minimum_active_coordinate_ratio")
+        if not np.isfinite(efficiency).all():
+            if not self.efficiency_components:
+                raise ValueError("Efficiency calculation produced non-finite values.")
+            warnings.warn("Infeasible denoised coordinates or undefined ratios: TE is NaN; "
+                          "frontier, noise_free and TE_raw coordinates are retained without clipping.",
+                          RuntimeWarning, stacklevel=3)
+        return efficiency
 
-        RED_KDE does not impose Stevenson truncated-normal inefficiency. Given
-        KDE estimates of f_u(u) on u >= 0 and f_v(v), it evaluates
-            E[u|eps] = int u f_v(eps+u) f_u(u) du / int f_v(eps+u) f_u(u) du.
+    def get_technical_efficiency(self, method=RED_MOM, kind="plugin"):
+        """Return an explicitly defined efficiency statistic.
+
+        Multiplicative: exp(-E[u|e]) by default, or E[exp(-u)|e] for
+        kind='conditional'. Cost efficiency uses the bounded reciprocal ratio.
+        residual_scale='log_ratio' uses this rule for dimensionless errors
+        under the explicit multiplicative extension of a positive fitted surface.
+        Additive production: (F-E[u|e])/F; additive cost: F/(F+E[u|e]).
+        DDF: the minimum active-coordinate denoised ratio, with all components
+        available separately. Invalid physical coordinates yield NaN, not clipping.
+        These are estimates conditional on a fitted frontier, not observed truth.
         """
-        eps_raw = np.asarray(self.residual_minus, dtype=float).reshape(-1)
-        u_sample = np.asarray(self.kde_u_sample, dtype=float).reshape(-1)
-        v_sample = np.asarray(self.kde_v_sample, dtype=float).reshape(-1)
-        finite_u = u_sample[np.isfinite(u_sample) & (u_sample >= 0)]
-        finite_v = v_sample[np.isfinite(v_sample)]
-        if finite_u.size < 3 or finite_v.size < 3:
-            raise ValueError("RED_KDE conditional mean requires finite u and v KDE samples.")
-        if np.nanmax(finite_u) <= 1e-12:
-            return np.zeros_like(eps_raw, dtype=float)
+        if kind not in ("plugin", "conditional"):
+            raise ValueError("kind must be 'plugin' or 'conditional'.")
+        if (kind == "conditional" and self.residual_scale != "log_ratio"
+                and (self.is_ddf or self.cet != CET_MULT)):
+            raise ValueError("Conditional exponential efficiency requires a multiplicative model.")
+        uhat = self.get_technical_inefficiency(method)
+        self.uhat = np.asarray(uhat, dtype=float)
+        if kind == "conditional":
+            self.TE = self.__conditional_efficiency()
+        else:
+            self.TE = self.__efficiency_from_inefficiency(uhat)
+        return self.TE
 
-        kde_u = self.__safe_gaussian_kde(finite_u)
-        kde_v = self.__safe_gaussian_kde(finite_v)
-        if kde_u is None or kde_v is None:
-            raise ValueError("RED_KDE could not construct KDE densities for u and v.")
+    def __conditional_efficiency(self):
+        """E[exp(-u) | e], distinct from exp(-E[u | e])."""
+        if self.sigma_u > 0 and self.sigma_v > 0:
+            m, s = self.mu_star, self.sigma_star
+            log_efficiency = (-m + s ** 2 / 2 + stats.norm.logcdf(m / s - s)
+                              - stats.norm.logcdf(m / s))
+            return np.exp(log_efficiency)
+        return np.exp(-self.uhat)
 
-        u_upper = max(
-            float(np.quantile(finite_u, 0.995)) * 1.5,
-            float(np.max(finite_u)) * 1.1,
-            float(np.std(finite_u, ddof=1)) * 8.0,
-            1e-8,
+    def get_technical_efficiency_components(self, method=RED_MOM):
+        """Return the error decomposition, efficiency and coordinate diagnostics."""
+        efficiency = self.get_technical_efficiency(method)
+        result = pd.DataFrame({"residual": self.model.get_residual(),
+                               "u_hat": self.uhat, "TE": efficiency})
+        if self.residual_scale == "log_ratio" or (not self.is_ddf and self.cet == CET_MULT):
+            result["TE_plugin"] = efficiency
+            result["TE_conditional"] = self.__conditional_efficiency()
+        if hasattr(self, "residual_minus"):
+            result["composite_error"] = self.residual_minus
+            result["centered_production_residual"] = self.residual_minus + self.mu
+        if hasattr(self, "frontier_shift"):
+            result["frontier_shift"] = self.frontier_shift
+        if self.residual_scale == "log_ratio":
+            coordinate = self.efficiency_coordinate
+            sign = self.coordinate_sign
+            log_frontier = np.log(self.fitted_coordinate) + sign * self.frontier_shift
+            frontier = np.exp(log_frontier)
+            noise_free = np.exp(log_frontier - sign * self.uhat)
+            if (not np.isfinite(noise_free).all() or not np.isfinite(frontier).all()
+                    or np.any(frontier <= 0) or np.any(noise_free <= 0)):
+                raise ValueError("The multiplicative frontier or noise-free level is not representable.")
+            result["log_ratio_residual"] = self.production_residual
+            result[f"observed_{coordinate}"] = self.observed_coordinate
+            result[f"fitted_{coordinate}"] = self.fitted_coordinate
+            result[f"frontier_{coordinate}"] = frontier
+            result[f"noise_free_{coordinate}"] = noise_free
+            result["conditional_log_noise"] = sign * (self.residual_minus + self.uhat)
+            result["frontier_scale"] = np.exp(sign * self.frontier_shift)
+            result["negative_frontier"] = False
+            self.diagnostics.update(
+                efficiency_model="multiplicative_log_ratio_extension",
+                efficiency_coordinate=coordinate, inefficiency_units="log_ratio",
+                frontier_scale=float(np.exp(sign * self.frontier_shift)),
+                negative_frontier_count=0, no_clipping=True,
+                first_stage_proportionality_assumed=True,
+            )
+        elif self.is_ddf or self.cet == CET_ADDI:
+            if self.is_ddf:
+                result["directional_distance"] = self.uhat
+            for name, values in self.efficiency_components.items():
+                result[name] = values
+        return result
+
+    def get_technical_efficiency_all(self, method=RED_MOM):
+        return self.get_technical_efficiency_components(method)
+
+    def get_ddf_radial_efficiency_components(self, method=RED_MOM, orientation="output"):
+        """Reproject denoised DDF coordinates onto the VRS frontier envelopment.
+
+        Ordinary outputs use Kuosmanen and Johnson's (2017) reference technology.
+        Bad outputs additionally use the book's nonnegative bad-output slopes
+        and joint weak-disposal constraints. This is an explicit extension.
+        Estimation directions remove noise; radial evaluation holds the other
+        denoised variable groups fixed. Context needs a common reference first.
+        """
+        from .DDFfrontier import DDFfrontier
+        if not self.is_ddf or self.residual_scale != "model" or self.model.fun != FUN_PROD:
+            raise ValueError("Radial reevaluation requires an additive production DDF model.")
+        if orientation not in ("output", "input", "bad"):
+            raise ValueError("orientation must be 'output', 'input' or 'bad'.")
+        has_bads = getattr(self.model, "b", None) is not None and np.asarray(self.model.b).size > 0
+        if orientation == "bad" and not has_bads:
+            raise ValueError("Bad-output efficiency requires bad-output coordinates.")
+        if getattr(self.model, "z", None) is not None:
+            raise NotImplementedError("Radial reevaluation with contextual variables requires "
+                                      "a common environmental reference.")
+        uhat = np.asarray(self.get_technical_inefficiency(method), dtype=float)
+        self.uhat = uhat
+        coordinates = {}
+        groups = [("x", self.gx, -1), ("y", self.gy, 1)]
+        if has_bads:
+            groups.append(("b", self.gb, -1))
+        for name, direction, sign in groups:
+            observed = np.asarray(getattr(self.model, name), dtype=float).reshape(len(uhat), -1)
+            direction = np.asarray(direction, dtype=float)
+            if self.basexy is not None:
+                observed = observed + sign * np.asarray(self.basexy)[:, None] * direction
+            frontier = observed - sign * self.residual_minus[:, None] * direction
+            noise_free = frontier - sign * uhat[:, None] * direction
+            coordinates[name] = (observed, frontier, noise_free)
+        frontier_b = coordinates["b"][1] if has_bads else None
+        noise_free_b = coordinates["b"][2] if has_bads else None
+        self.ddf_frontier = DDFfrontier(coordinates["x"][1], coordinates["y"][1], frontier_b)
+        reference_check = self.ddf_frontier.get_directional_distance(
+            coordinates["x"][1], coordinates["y"][1], self.gx, self.gy,
+            b=frontier_b, gb=self.gb if has_bads else None,
         )
-        grid_count = int(min(1200, max(300, finite_u.size * 4)))
-        u_grid = np.linspace(0.0, u_upper, grid_count)
-        fu = self.__kde_reflected_u_pdf(kde_u, u_grid)
-        if not np.any(fu > 0):
-            raise ValueError("RED_KDE estimated a zero inefficiency density on the integration grid.")
-
-        out = np.full_like(eps_raw, np.nan, dtype=float)
-        for idx, eps_value in enumerate(eps_raw):
-            if not np.isfinite(eps_value):
-                continue
-            fv = kde_v(eps_value + u_grid)
-            integrand = fu * fv
-            integrand = np.where(np.isfinite(integrand) & (integrand > 0), integrand, 0.0)
-            den = np.trapz(integrand, u_grid)
-            if not np.isfinite(den) or den <= 1e-300:
-                continue
-            num = np.trapz(u_grid * integrand, u_grid)
-            out[idx] = max(float(num / den), 0.0)
-
-        self.kde_integration_grid = u_grid
-        return out
-
-    def __gaussian_kernel_estimation(self, residual):
-        """Nonparametric KDE residual decomposition for RED_KDE.
-
-        This path does not estimate Stevenson truncated-normal parameters. It
-        orients the residual to eps_obs = v - u + E[u], builds a nonnegative
-        one-sided seed for u, estimates f_u and f_v by KDE, and lets
-        get_technical_inefficiency(RED_KDE) recover firm-level u_hat by
-        numerical conditional expectation.
-        """
-        eps_observed = self.__kde_oriented_residual(residual)
-        eps_observed = np.asarray(eps_observed, dtype=float).reshape(-1)
-        finite_mask = np.isfinite(eps_observed)
-        finite_eps = eps_observed[finite_mask]
-        if finite_eps.size < 3:
-            raise ValueError("KDE residual decomposition requires at least three finite residuals.")
-
-        u_seed = self.__kde_initial_inefficiency_sample(finite_eps)
-        mu = float(np.mean(u_seed))
-        eps_raw_finite = finite_eps - mu
-        v_seed = eps_raw_finite + u_seed
-        v_seed = v_seed - np.mean(v_seed)
-
-        residual_minus = np.full_like(eps_observed, np.nan, dtype=float)
-        residual_minus[finite_mask] = eps_observed[finite_mask] - mu
-
-        self.mu = mu
-        self.mu_latent = np.nan
-        self.sigma_u = float(np.std(u_seed, ddof=1)) if u_seed.size > 1 else 0.0
-        self.sigma_v = float(np.std(v_seed, ddof=1)) if v_seed.size > 1 else 0.0
-        self.lamda = self.sigma_u / self.sigma_v if self.sigma_v > 1e-12 else np.inf
-        self.kde_u_sample = np.maximum(u_seed, 0.0)
-        self.kde_v_sample = v_seed
-        self.kde_method = "nonparametric_conditional_mean"
-        self.residual_minus = residual_minus
-
-
-    # def get_SDFDDFhat(self, method=RED_KDE):
-    #     """
-    #     Args:
-    #         method (String, optional): RED_MOM (Method of moments) or RED_QLE (Quassi-likelihood estimation). Defaults to RED_MOM.
-    #
-    #     Calculate the StoNED frontier
-    #     """
-    #     tools.assert_optimized(self.model.optimization_status)
-    #     self.get_mean_of_inefficiency(method)
-    #
-    #     model2 = CNLSSDFDDF_FRONTIER.CNLSDDF(self.data, sent=self.sent,
-    #                    muhat=self.mu, epsilonhat=self.epsilonhat, z=self.z, gy=self.gy, gx=self.gx, fun = self.fun, rts=self.rts)
-    #     model2.optimize(solver="mosek")
-    #     SDFDDF = model2.get_obj_minus_ddf()
-    #     return  SDFDDF
-
+        tolerance = 1e-7 * max(1., float(np.max(np.abs(self.residual_minus))))
+        if (not reference_check.status.eq("ok").all()
+                or np.any(np.abs(reference_check.distance) > tolerance)):
+            raise ValueError("Recovered points are not on the VRS frontier in the estimation "
+                             "direction; check the fitted shape constraints, weak disposal "
+                             "and residuals.")
+        result = self.ddf_frontier.get_radial_efficiency(
+            coordinates["x"][2], coordinates["y"][2], orientation, b=noise_free_b,
+        )
+        result["u_hat"] = uhat
+        result["composite_error"] = self.residual_minus
+        result["frontier_distance"] = -self.residual_minus
+        result["frontier_envelopment_distance"] = reference_check.distance.to_numpy()
+        result["conditional_original_noise"] = -self.residual_minus - uhat
+        for name, (observed, frontier, noise_free) in coordinates.items():
+            for j in range(observed.shape[1]):
+                result[f"observed_{name}_{j}"] = observed[:, j]
+                result[f"frontier_{name}_{j}"] = frontier[:, j]
+        self.diagnostics.update(efficiency_kind=f"denoised_{orientation}_radial",
+                                evaluation_technology=("vrs_weak_disposal_envelopment" if has_bads
+                                                       else "vrs_free_disposal_envelopment"),
+                                first_stage_rts=getattr(self.model, "rts", None),
+                                maximum_frontier_distance=float(np.max(np.abs(reference_check.distance))),
+                                no_clipping=True,
+                                invalid_efficiency_count=int(result.TE.isna().sum()))
+        self.TE = result.TE.to_numpy()
+        return result
 
     def richardson_lucy_blind_corrected(self, method):
-        # Legacy Richardson-Lucy deconvolution helper. Current RED_KDE uses
-        # nonparametric KDE conditional-mean integration and does not call this.
-        """
-        修正后的Richardson-Lucy Blind Deconvolution算法，用于从残差epsilon中估计u和v。
-
-        参数：
-        -----------
-        epsilon : 1D numpy数组
-            残差，用于估计效率u和噪声v。
-        kernel_size : int
-            噪声核v的大小。
-        max_m : int
-            最大的盲迭代次数。
-        max_j : int
-            每个盲迭代中的RL迭代次数。
-        tol : float
-            收敛容差。
-        verbose : bool
-            如果为True，则打印收敛信息。
-
-        返回：
-        --------
-        u_final : 1D numpy数组
-            估计的企业特定效率。
-        v_final : 1D numpy数组
-            估计的噪声核。
-        """
-        kernel_size = 5
-        max_m = 500
-        max_j = 500
-        tol = 1e-16
-        verbose = True
-        # 确保epsilon是1D numpy数组
-        tools.assert_optimized(self.model.optimization_status)
-        self.get_mean_of_inefficiency(method)
-        # print("????????????????")
-        epsilon = self.model.get_residual() + self.mu
-        epsilon = np.asarray(epsilon, dtype=np.float64).flatten()
-        N = len(epsilon)
-
-        # 选择一个足够大的M以确保epsilon_shifted为非负
-        M = max(0, -np.min(epsilon)) + 1.0
-        epsilon_shifted = epsilon + M
-
-        # 初始化u和v
-        u = epsilon_shifted.copy()  # 按描述初始化u为调整后的残差
-        v = np.ones(kernel_size, dtype=np.float64) / kernel_size  # 初始化v为全1向量并归一化
-
-        # 小常数防止除以零
-        eps = 1e-12
-
-        for m in range(max_m):
-            if verbose:
-                print(f"盲迭代 {m+1}/{max_m}")
-
-            # 备份当前u和v以检查收敛
-            u_prev = u.copy()
-            v_prev = v.copy()
-
-            # Step 2.1: 更新v
-            for j in range(max_j):
-                # 计算当前的预测epsilon
-                u_convolved_v = convolve(u, v, mode='same') + eps
-
-                # 计算E
-                E = epsilon_shifted / u_convolved_v
-
-                # 互相关u和E来更新v
-                correlation = correlate(u, E, mode='full')
-
-                # 截取与kernel_size对齐的部分
-                center = len(correlation) // 2
-                start = center - kernel_size // 2
-                end = start + kernel_size
-                correlation = correlation[start:end]
-
-                # 更新v
-                v *= correlation
-
-                # 防止v中出现全部为零的情况
-                sum_v = np.sum(v)
-                if sum_v > 0:
-                    v /= sum_v  # 归一化v
-                else:
-                    v = np.ones(kernel_size, dtype=np.float64) / kernel_size  # 重置v并归一化
-
-                if verbose and j == 0:
-                    print(f"  更新v的第 {j+1}/{max_j} 次RL迭代")
-
-            # Step 2.2: 更新u
-            for j in range(max_j):
-                # 重新计算预测epsilon
-                u_convolved_v = convolve(u, v, mode='same') + eps
-
-                # 计算E
-                E = epsilon_shifted / u_convolved_v
-
-                # 卷积v和E来更新u
-                convolution = convolve(E, v[::-1], mode='same')  # 旋转v以实现互相关
-
-                # 更新u
-                u *= convolution
-
-                # 确保u非负
-                u = np.maximum(u, 0)
-
-                if verbose and j == 0:
-                    print(f"  更新u的第 {j+1}/{max_j} 次RL迭代")
-
-            # 检查收敛
-            delta_u = np.linalg.norm(u - u_prev) / (np.linalg.norm(u_prev) + eps)
-            delta_v = np.linalg.norm(v - v_prev) / (np.linalg.norm(v_prev) + eps)
-            if verbose:
-                print(f"  收敛信息: Δu = {delta_u:.6e}, Δv = {delta_v:.6e}")
-            if delta_u < tol and delta_v < tol:
-                if verbose:
-                    print("  已达到收敛条件，提前终止迭代。")
-                break
-
-        # 最终的u需要减去M
-        u_final = u - M
-
-        # 确保u_final非负
-        u_final = np.maximum(u_final, 0)
-
-        return u_final
+        """The legacy convolution of DMU rows is not an identified StoNED estimator."""
+        raise NotImplementedError("Blind convolution across DMU rows is not a StoNED residual decomposition.")

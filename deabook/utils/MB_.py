@@ -12,10 +12,63 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from collections.abc import Mapping
 from pyomo.environ import ConcreteModel, Constraint, Objective, Reals, Set, Var, minimize, value
 
-from ..constant import OPT_DEFAULT, RTS_VRS1
-from ..core import SolverConfig, select_rows, solve_pyomo_model
+from ..constant import OPT_DEFAULT, RTS_CRS, RTS_VRS, RTS_VRS1
+from ..core import SolverConfig, select_rows, solve_pyomo_model, validate_rts
+
+
+def validate_abatement(spec, pollutants):
+    """Map each controllable pollutant to its own observed removal column."""
+    if spec is None:
+        return {}
+    if not isinstance(spec, Mapping):
+        raise ValueError("abatement must map emission names to removal column names")
+    if any(name not in pollutants for name in spec):
+        raise ValueError("abatement keys must be emission names declared in sent")
+    if any(not isinstance(column, str) or not column for column in spec.values()):
+        raise ValueError("abatement values must be nonempty column names")
+    if len(set(spec.values())) != len(spec):
+        raise ValueError("Each pollutant requires a separate abatement column")
+    return dict(spec)
+
+
+def abatement_values(spec, frame, pollutants):
+    values = np.zeros((len(frame), len(pollutants)))
+    for m, name in enumerate(pollutants):
+        if name in spec:
+            column = spec[name]
+            if column not in frame.columns:
+                raise ValueError(f"Abatement column {column!r} not found")
+            values[:, m] = frame[column].to_numpy(float)
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("Abatement data must be finite and nonnegative")
+    return values
+
+
+def coefficient_values(spec, frame, pollutants, variables, name, *, nonpolluting=0):
+    """Resolve constant or column-based coefficients, preserving frame order."""
+    matrix = np.asarray(spec, dtype=object)
+    if matrix.shape != (pollutants, variables):
+        raise ValueError(f"{name} must have shape ({pollutants}, {variables})")
+    values = np.empty((len(frame), pollutants, variables), dtype=float)
+    for m in range(pollutants):
+        for k in range(variables):
+            entry = matrix[m, k]
+            if isinstance(entry, str):
+                if entry not in frame.columns:
+                    raise ValueError(f"{name} coefficient column {entry!r} not found")
+                entry = frame[entry].to_numpy(dtype=float)
+            values[:, m, k] = entry
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError(f"{name} coefficients must be finite and nonnegative")
+    if np.any(values[:, :, :nonpolluting] != 0):
+        raise ValueError(
+            f"{name} coefficients for non-polluting variables must be zero; "
+            "declare material-carrying variables in the polluting group in sent"
+        )
+    return values
 
 
 class _BasicMBBase:
@@ -42,6 +95,7 @@ class _BasicMBBase:
         level,
         evalindex,
         refindex,
+        abatement=None,
     ):
         self.data = data
         self.inputvars_np = list(inputvars_np)
@@ -51,23 +105,37 @@ class _BasicMBBase:
         self.unoutputvars = list(unoutputvars)
         self.sx = sx
         self.sy = sy
-        self.rts = rts
+        self.rts = validate_rts(rts, {RTS_CRS, RTS_VRS, RTS_VRS1})
         self.level = level
         self.evalindex = evalindex
         self.refindex = refindex
+        self.abatement = validate_abatement(abatement, self.unoutputvars)
 
-        self.sx_np = np.asarray(self.sx)[:, : len(self.inputvars_np)]
-        self.sx_p = np.asarray(self.sx)[:, len(self.inputvars_np) :]
+        self.sx_np = np.asarray(self.sx, dtype=object)[:, : len(self.inputvars_np)]
+        self.sx_p = np.asarray(self.sx, dtype=object)[:, len(self.inputvars_np) :]
         if self.outputvars_np is None:
             self.sy_np = None
-            self.sy_p = np.asarray(self.sy) if self.outputvars_p is not None else None
+            self.sy_p = np.asarray(self.sy, dtype=object) if self.outputvars_p is not None else None
         else:
             split_at = len(self.outputvars_np)
-            self.sy_np = np.asarray(self.sy)[:, :split_at]
-            self.sy_p = np.asarray(self.sy)[:, split_at:] if self.outputvars_p is not None else None
+            self.sy_np = np.asarray(self.sy, dtype=object)[:, :split_at]
+            self.sy_p = np.asarray(self.sy, dtype=object)[:, split_at:] if self.outputvars_p is not None else None
 
         eval_df = select_rows(self.data, self.evalindex, "evalindex")
         ref_df = select_rows(self.data, self.refindex, "refindex")
+        self._abatement_by_dmu = dict(zip(eval_df.index, abatement_values(
+            self.abatement, eval_df, self.unoutputvars)))
+        self._abatement_ref = pd.DataFrame(
+            abatement_values(self.abatement, ref_df, self.unoutputvars), index=ref_df.index)
+        sx_values = coefficient_values(self.sx, eval_df, len(self.unoutputvars),
+                                       len(self.inputvars_np) + len(self.inputvars_p), "sx",
+                                       nonpolluting=len(self.inputvars_np))
+        self._sx_by_dmu = dict(zip(eval_df.index, sx_values))
+        if self._has_y_np or self._has_y_p:
+            sy_values = coefficient_values(self.sy, eval_df, len(self.unoutputvars),
+                                           len(self.outputvars_np or []) + len(self.outputvars_p or []), "sy",
+                                           nonpolluting=len(self.outputvars_np or []))
+            self._sy_by_dmu = dict(zip(eval_df.index, sy_values))
         self._assign_frames(eval_df, ref_df)
         self._build_all_models()
 
@@ -151,6 +219,11 @@ class _BasicMBBase:
             model.objy_np = Var(model.Lnp, bounds=(0.0, None), within=Reals, doc="object y_np")
 
         model.lamda = Var(model.I2, bounds=(0.0, None), within=Reals, doc="intensity variables")
+        if self.abatement:
+            model.thetaa = Var(model.B, bounds=(0.0, None), doc="reference removal gain")
+            model.abatement = Constraint(model.B, rule=lambda model, m:
+                sum(model.lamda[j] * self._abatement_ref.loc[j, m] for j in model.I2)
+                - model.thetaa[m] == self._abatement_by_dmu[self.I0][m])
         model.objective = Objective(rule=self._objective_rule(), sense=minimize, doc="objective function")
         model.input_np = Constraint(model.Knp, rule=self._input_np_rule(), doc="input_np constraint")
         model.input_p = Constraint(model.Kp, rule=self._input_p_rule(), doc="input_p constraint")
@@ -160,7 +233,7 @@ class _BasicMBBase:
             model.output_p = Constraint(model.Lp, rule=self._output_p_rule(), doc="output_p constraint")
         model.undesirable_output = Constraint(model.B, rule=self._undesirable_output_rule(), doc="undesirable output constraint")
         model.mb = Constraint(model.B, rule=self._mb_rule(), doc="material balance constraint")
-        if self.rts == RTS_VRS1:
+        if self.rts in (RTS_VRS, RTS_VRS1):
             model.vrs = Constraint(rule=self._vrs_rule(), doc="various return to scale rule")
         return model
 
@@ -231,13 +304,19 @@ class _BasicMBBase:
         return model.thetay_p[lp]
 
     def _mb_lhs(self, model, b):
-        input_term = sum(self.sx_p[b][kp] * self._input_pollution_gap(model, kp) for kp in model.Kp)
-        output_term = 0 if not self._has_y_p else sum(self.sy_p[b][lp] * self._output_pollution_gap(model, lp) for lp in model.Lp)
+        sx = self._sx_by_dmu[self.I0][b, len(self.inputvars_np):]
+        input_term = sum(sx[kp] * self._input_pollution_gap(model, kp) for kp in model.Kp)
+        if self._has_y_p:
+            sy = self._sy_by_dmu[self.I0][b, len(self.outputvars_np or []):]
+            output_term = sum(sy[lp] * self._output_pollution_gap(model, lp) for lp in model.Lp)
+        else:
+            output_term = 0
         return input_term + output_term
 
     def _mb_rule(self):
         def mb_rule(model, b):
-            return self._mb_lhs(model, b) == self.b.loc[self.I0, self.bcol[b]] - model.objb[b]
+            removal_gain = model.thetaa[b] if self.abatement else 0
+            return self._mb_lhs(model, b) == self.b.loc[self.I0, self.bcol[b]] - model.objb[b] - removal_gain
 
         return mb_rule
 
@@ -261,6 +340,15 @@ class _BasicMBBase:
             else:
                 obj[ind] = np.nan
                 objb[ind] = [np.nan for _ in problem.B]
+            if self.abatement:
+                for m, name in enumerate(self.unoutputvars):
+                    gain = value(problem.thetaa[m]) if outcome.ok else np.nan
+                    observed = self._abatement_by_dmu[ind][m]
+                    effective = observed + gain
+                    data2.loc[ind, f"abatement_gain_{name}"] = gain
+                    data2.loc[ind, f"effective_abatement_{name}"] = effective
+                    data2.loc[ind, f"abatement_efficiency_{name}"] = (
+                        observed / effective if effective > 0 else np.nan)
 
         obj_df = pd.DataFrame(obj, index=["obj"]).T
         objb_df = pd.DataFrame(objb).T
@@ -278,29 +366,29 @@ class _BasicMBBase:
 class MB1111(_BasicMBBase):
     """Basic MB model with ``x_np + x_p = y_np + y_p : b``."""
 
-    def __init__(self, data, inputvars_np, inputvars_p, outputvars_np, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex):
-        self._init_basic_mb(data, inputvars_np, inputvars_p, outputvars_np, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex)
+    def __init__(self, data, inputvars_np, inputvars_p, outputvars_np, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement=None):
+        self._init_basic_mb(data, inputvars_np, inputvars_p, outputvars_np, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement)
 
 
 class MB1110(_BasicMBBase):
     """Basic MB model with ``x_np + x_p = y_np : b``."""
 
-    def __init__(self, data, inputvars_np, inputvars_p, outputvars_np, unoutputvars, sx, sy, rts, level, evalindex, refindex):
-        self._init_basic_mb(data, inputvars_np, inputvars_p, outputvars_np, None, unoutputvars, sx, sy, rts, level, evalindex, refindex)
+    def __init__(self, data, inputvars_np, inputvars_p, outputvars_np, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement=None):
+        self._init_basic_mb(data, inputvars_np, inputvars_p, outputvars_np, None, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement)
 
 
 class MB1101(_BasicMBBase):
     """Basic MB model with ``x_np + x_p = y_p : b``."""
 
-    def __init__(self, data, inputvars_np, inputvars_p, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex):
-        self._init_basic_mb(data, inputvars_np, inputvars_p, None, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex)
+    def __init__(self, data, inputvars_np, inputvars_p, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement=None):
+        self._init_basic_mb(data, inputvars_np, inputvars_p, None, outputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement)
 
 
 class MB1100(_BasicMBBase):
     """Basic MB model with ``x_np + x_p = : b``."""
 
-    def __init__(self, data, inputvars_np, inputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex):
-        self._init_basic_mb(data, inputvars_np, inputvars_p, None, None, unoutputvars, sx, sy, rts, level, evalindex, refindex)
+    def __init__(self, data, inputvars_np, inputvars_p, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement=None):
+        self._init_basic_mb(data, inputvars_np, inputvars_p, None, None, unoutputvars, sx, sy, rts, level, evalindex, refindex, abatement)
 
 
 __all__ = ["MB1111", "MB1110", "MB1101", "MB1100"]

@@ -17,11 +17,12 @@ def data_path(name):
     current working directory. Manifests call this via
     ``pd.read_excel(deabook.data_path("oecd data.xlsx"))``.
     """
-    try:
-        return str(files("deabook").joinpath("example", "book_cases", "data", name))
-    except (ModuleNotFoundError, FileNotFoundError, TypeError):
-        # Fallback for running directly from the source tree
-        return str(Path(__file__).resolve().parent / "example" / "book_cases" / "data" / name)
+    if not isinstance(name, str) or not name or Path(name).name != name or "\\" in name:
+        raise ValueError("name must be a bundled data filename.")
+    resource = files("deabook").joinpath("data", name)
+    if not resource.is_file():
+        raise FileNotFoundError(f"Bundled example data not found: {name}")
+    return str(resource)
 # from . import CNLS
 # from . import CNLSSDFDDF
 # from . import CNLSSDFDDFweak

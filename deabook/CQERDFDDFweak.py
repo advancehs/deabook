@@ -3,10 +3,13 @@
 
 from pyomo.environ import ConcreteModel, Set, Var, Objective, minimize, Constraint
 from pyomo.core.expr.numvalue import NumericValue
+import warnings
+
 import numpy as np
 import pandas as pd
-from .constant import CET_ADDI, CET_MULT, FUN_PROD, FUN_COST, RTS_CRS, RTS_VRS, RTS_VRS1, OPT_LOCAL, OPT_DEFAULT
+from .constant import CET_ADDI, CET_MULT, FUN_PROD, FUN_COST, RTS_CRS, RTS_VRS, RTS_VRS1, OPT_LOCAL, OPT_DEFAULT, RED_QLE
 from .utils import tools
+from .utils._directional_efficiency import directional_efficiency_components
 
 
 def _as_2d(value):
@@ -57,6 +60,7 @@ class CQRweak:
         self.problem_status = 0
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
+        self.problem_status, self.optimization_status = None, 0
         self.problem_status, self.optimization_status = tools.optimize_model(self.__model__, email, self.cet, solver)
 
     def __objective_rule(self):
@@ -103,27 +107,19 @@ class CQRweak:
         if self.rts == RTS_VRS or self.rts == RTS_VRS1:
             if self.fun == FUN_PROD:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return model.alpha[h] + sum(model.beta[h, j] * self.x[i][j] for j in model.J) >= 0
                 return disposability_rule
             if self.fun == FUN_COST:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return model.alpha[h] + sum(model.beta[h, j] * self.x[i][j] for j in model.J) <= 0
                 return disposability_rule
         if self.rts == RTS_CRS:
             if self.fun == FUN_PROD:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return sum(model.beta[h, j] * self.x[i][j] for j in model.J) >= 0
                 return disposability_rule
             if self.fun == FUN_COST:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return sum(model.beta[h, j] * self.x[i][j] for j in model.J) <= 0
                 return disposability_rule
         raise ValueError('Undefined model parameters.')
@@ -137,6 +133,12 @@ class CQRweak:
     def get_alpha(self):
         tools.assert_optimized(self.optimization_status)
         return np.asarray(list(self.__model__.alpha[:].value), dtype=float)
+
+    def get_lamda(self):
+        tools.assert_optimized(self.optimization_status)
+        if self.z is None:
+            raise ValueError("The model has no contextual variables.")
+        return np.asarray(list(self.__model__.lamda[:].value), dtype=float)
 
     def get_beta(self):
         tools.assert_optimized(self.optimization_status)
@@ -160,6 +162,48 @@ class CQRweak:
         tools.assert_optimized(self.optimization_status)
         return np.asarray(list(self.__model__.frontier[:].value), dtype=float)
 
+    def get_deterministic_efficiency_components(self):
+        """Envelop the sample by scaling the fitted positive quantile surface.
+
+        Production: c = max(log(y/q)), f = q*exp(c), TE = y/f.
+        Cost: c = max(log(q/y)), f = q*exp(-c), TE = f/y.
+        This deterministic extension attributes every frontier gap to
+        inefficiency. It does not estimate or separate random noise and is
+        not a substitute for a failed MOM, QLE or KDE decomposition.
+        """
+        tools.assert_optimized(self.optimization_status)
+        if self.y.shape[1] != 1:
+            raise ValueError("Deterministic quantile efficiency requires one output.")
+        observed = self.y[:, 0]
+        fitted = np.asarray(self.get_frontier(), dtype=float).reshape(-1)
+        if (observed.shape != fitted.shape or not np.isfinite(observed).all()
+                or not np.isfinite(fitted).all() or np.any(observed <= 0)
+                or np.any(fitted <= 0)):
+            raise ValueError("Deterministic quantile efficiency requires positive finite observed and fitted values.")
+        if self.fun not in (FUN_PROD, FUN_COST):
+            raise ValueError("Undefined production/cost frontier.")
+
+        sign = 1 if self.fun == FUN_PROD else -1
+        log_ratio = sign * (np.log(observed) - np.log(fitted))
+        correction = float(log_ratio.max())
+        log_inefficiency = correction - log_ratio
+        frontier = np.exp(np.log(fitted) + sign * correction)
+        if not np.isfinite(frontier).all() or np.any(frontier <= 0):
+            raise ValueError("Corrected quantile frontier is outside the finite positive range.")
+        return pd.DataFrame({
+            "observed_y_0": observed,
+            "fitted_y_0": fitted,
+            "frontier_y_0": frontier,
+            "log_ratio": log_ratio,
+            "envelope_correction": correction,
+            "log_inefficiency": log_inefficiency,
+            "TE": np.exp(-log_inefficiency),
+        })
+
+    def get_deterministic_efficiency(self):
+        """Return deterministic sample-envelope efficiencies without clipping."""
+        return self.get_deterministic_efficiency_components()["TE"].to_numpy()
+
 
 class CERweak(CQRweak):
     """Convex expectile regression with weak disposability."""
@@ -176,6 +220,14 @@ class CQRDDFweak:
     def __init__(self, data, sent, tau, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
         self.y, self.x, self.b, self.z, self.gy, self.gx, self.gb = _parse_data_sent(
             data, sent, z=z, gy=gy, gx=gx, gb=gb, evalindex=evalindex, refindex=refindex)
+        # assert_valid_yxbz returns the directional vectors as name-indexed
+        # pandas Series, but the translation rule indexes them positionally via
+        # model.J / model.K / model.L. Keep them positional so they line up
+        # with the columns of self.x / self.y / self.b.
+        self.gx = np.asarray(self.gx, dtype=float).reshape(-1)
+        self.gy = np.asarray(self.gy, dtype=float).reshape(-1)
+        if type(self.gb) != type(None):
+            self.gb = np.asarray(self.gb, dtype=float).reshape(-1)
         self.tau = tau
         self.fun = fun
         self.rts = rts
@@ -202,6 +254,7 @@ class CQRDDFweak:
         self.problem_status = 0
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
+        self.problem_status, self.optimization_status = None, 0
         self.problem_status, self.optimization_status = tools.optimize_model(self.__model__, email, CET_ADDI, solver)
 
     def __objective_rule(self):
@@ -253,27 +306,19 @@ class CQRDDFweak:
         if self.rts == RTS_VRS or self.rts == RTS_VRS1:
             if self.fun == FUN_PROD:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return model.alpha[h] + sum(model.beta[h, j] * self.x[i][j] for j in model.J) >= 0
                 return disposability_rule
             if self.fun == FUN_COST:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return model.alpha[h] + sum(model.beta[h, j] * self.x[i][j] for j in model.J) <= 0
                 return disposability_rule
         if self.rts == RTS_CRS:
             if self.fun == FUN_PROD:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return sum(model.beta[h, j] * self.x[i][j] for j in model.J) >= 0
                 return disposability_rule
             if self.fun == FUN_COST:
                 def disposability_rule(model, i, h):
-                    if i == h:
-                        return Constraint.Skip
                     return sum(model.beta[h, j] * self.x[i][j] for j in model.J) <= 0
                 return disposability_rule
         raise ValueError('Undefined model parameters.')
@@ -287,6 +332,12 @@ class CQRDDFweak:
     def get_alpha(self):
         tools.assert_optimized(self.optimization_status)
         return np.asarray(list(self.__model__.alpha[:].value), dtype=float)
+
+    def get_lamda(self):
+        tools.assert_optimized(self.optimization_status)
+        if self.z is None:
+            raise ValueError("The model has no contextual variables.")
+        return np.asarray(list(self.__model__.lamda[:].value), dtype=float)
 
     def get_beta(self):
         tools.assert_optimized(self.optimization_status)
@@ -325,8 +376,7 @@ class CERDDFweak(CQRDDFweak):
             return sum(self.tau * model.epsilon_plus[i] ** 2 + (1 - self.tau) * model.epsilon_minus[i] ** 2 for i in model.I)
         return objective_rule
 
-from .utils import CQRweakG1, CQRweakG2, CQRweakZG1, CQRweakZG2, sweet, interpolation
-from .utils import CQRDDFweakG1, CQRDDFweakG2, CQRDDFweakZG1, CQRDDFweakZG2
+from .utils import sweet
 import time
 
 class CQRweakG:
@@ -371,8 +421,11 @@ class CQRweakG:
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
+        # G 系列（约束生成）模块按需导入：chap10 走的是非 G 的 CQRweak / CQRDDFweak，
+        # 只有真正构造 CQRweakG 时才需要这些子模块。
+        from .utils import CQRweakG1, CQRweakG2, CQRweakZG1, CQRweakZG2
         if type(self.z) != type(None):
             model1 = CQRweakZG1.CQRweakZG1(
                 self.y, self.x, self.b, self.z, self.tau, self.cutactive, self.cet, self.fun, self.rts)
@@ -494,7 +547,7 @@ class CQRweakG:
                         self.active[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
     def __convergence_test_weak(self, alpha, beta,delta):
@@ -574,7 +627,7 @@ class CQRweakG:
                         self.activeweak[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
     def display_status(self):
@@ -706,6 +759,7 @@ class CQRweakG:
     def get_predict(self, x_test):
         """Return the estimated function in testing sample"""
         tools.assert_optimized(self.optimization_status)
+        from .utils import interpolation
         return interpolation.interpolation(self.get_alpha(), self.get_beta(), x_test, fun=self.fun)
     
 
@@ -751,8 +805,9 @@ class CERweakG(CQRweakG):
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
+        from .utils import CQRweakG1, CQRweakG2, CQRweakZG1, CQRweakZG2
         if type(self.z) != type(None):
             model1 = CQRweakZG1.CERweakZG1(
                 self.y, self.x, self.b, self.z, self.tau, self.cutactive, self.cet, self.fun, self.rts)
@@ -874,7 +929,7 @@ class CERweakG(CQRweakG):
                         self.active[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
     def __convergence_test_weak(self, alpha, beta,delta):
@@ -954,7 +1009,7 @@ class CERweakG(CQRweakG):
                         self.activeweak[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
 # ---------------------------------------------------------------------------
@@ -1006,8 +1061,9 @@ class CQRDDFweakG:
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
+        from .utils import CQRDDFweakG1, CQRDDFweakG2, CQRDDFweakZG1, CQRDDFweakZG2
         if type(self.z) != type(None):
             model1 = CQRDDFweakZG1.CQRDDFweakZG1(
                 self.y, self.x, self.b, self.z, self.tau,self.cutactive, self.gy, self.gx, self.gb, self.fun, self.rts)
@@ -1138,7 +1194,7 @@ class CQRDDFweakG:
                         self.active[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
 
@@ -1221,7 +1277,7 @@ class CQRDDFweakG:
                         self.activeweak[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
     def display_status(self):
         """Display the status of problem"""
@@ -1367,8 +1423,9 @@ class CERDDFweakG(CQRDDFweakG):
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
+        from .utils import CQRDDFweakG1, CQRDDFweakG2, CQRDDFweakZG1, CQRDDFweakZG2
         if type(self.z) != type(None):
             model1 = CQRDDFweakZG1.CERDDFweakZG1(
                 self.y, self.x, self.b, self.z,self.tau, self.cutactive, self.gy, self.gx, self.gb, self.fun, self.rts)
@@ -1499,7 +1556,7 @@ class CERDDFweakG(CQRDDFweakG):
                         self.active[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
 
@@ -1582,10 +1639,10 @@ class CERDDFweakG(CQRDDFweakG):
                         self.activeweak[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 # ---------------------------------------------------------------------------
-# Deterministic efficiency helpers for weak CQER/CER models
+# Quantile diagnostics and stochastic efficiency for weak CQER/CER models
 # ---------------------------------------------------------------------------
 def _cqerw_as_2d(value):
     arr = np.asarray(value, dtype=float)
@@ -1611,24 +1668,17 @@ def _cqerw_to_numpy(value):
 
 def _cqerw_alpha(self):
     n = len(_cqerw_as_2d(self.y))
-    try:
-        alpha = _cqerw_to_numpy(self.get_alpha()).reshape(-1)
-        if alpha.size == n:
-            return alpha
-    except Exception:
-        pass
-    return np.zeros(n, dtype=float)
+    if self.rts == RTS_CRS:
+        return np.zeros(n, dtype=float)
+    return _cqerw_to_numpy(self.get_alpha()).reshape(-1)
 
 
 def _cqerw_lamda_effect(self):
     if getattr(self, "z", None) is None:
         return None
-    try:
-        z = _cqerw_as_2d(self.z)
-        lamda = _cqerw_to_numpy(self.get_lamda()).reshape(-1)
-        return z @ lamda
-    except Exception:
-        return None
+    z = _cqerw_as_2d(self.z)
+    lamda = _cqerw_to_numpy(self.get_lamda()).reshape(-1)
+    return z @ lamda
 
 
 def _cqerw_linear_frontier(self):
@@ -1660,17 +1710,13 @@ def _cqerw_ratio(numerator, denominator):
             numerator,
             denominator,
             out=np.full_like(numerator, np.nan, dtype=float),
-            where=np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 1e-12),
+            where=np.isfinite(numerator) & np.isfinite(denominator) & (denominator > 0),
         )
-    return np.clip(ratio, 0.0, 1.0)
+    return ratio
 
 
-def _cqerw_get_technical_efficiency(self):
-    """Return deterministic weak CQR/CER frontier efficiency.
-
-    This is not a StoNED/JLMS efficiency and does not use RED_MOM, RED_QLE,
-    or RED_KDE.  It is a deterministic ratio against the fitted weak frontier.
-    """
+def _cqerw_get_quantile_ratio(self):
+    """Return the raw position relative to a quantile, without clipping."""
     y = _cqerw_as_2d(self.y)[:, 0]
     frontier = _cqerw_as_1d(self.get_frontier())
     if self.fun == FUN_PROD:
@@ -1679,20 +1725,21 @@ def _cqerw_get_technical_efficiency(self):
         te = _cqerw_ratio(frontier, y)
     else:
         raise ValueError("Undefined model parameters.")
-    self.TE = te
+    self.quantile_ratio = te
     return te
 
 
-def _cqerw_get_technical_efficiency_components(self):
-    """Return deterministic weak CQR/CER efficiency components."""
+def _cqerw_get_quantile_components(self):
+    """Return the fitted quantile and raw position, not stochastic efficiency."""
     y = _cqerw_as_2d(self.y)[:, 0]
     frontier = _cqerw_as_1d(self.get_frontier())
-    te = self.get_technical_efficiency()
+    te = self.get_quantile_ratio()
     return pd.DataFrame({
         "y": y,
         "frontier": frontier,
         "residual": _cqerw_as_1d(self.get_residual()),
-        "TE": te,
+        "quantile_ratio": te,
+        "negative_adjustment": frontier < 0,
     })
 
 
@@ -1704,73 +1751,90 @@ def _cqerw_ddf_raw_distance(self):
 
 
 def _cqerw_ddf_get_directional_distance(self):
-    """Return nonnegative deterministic DDF distance to the fitted weak frontier."""
-    raw = _cqerw_ddf_raw_distance(self)
-    distance = np.where(np.isfinite(raw), np.maximum(raw, 0.0), np.nan)
+    """Return the signed distance to the fitted surface without clipping."""
+    distance = _cqerw_ddf_raw_distance(self)
     self.directional_distance = distance
     return distance
 
 
 def _cqerw_ddf_components(self):
-    distance = _cqerw_as_1d(self.get_directional_distance())
-    x = _cqerw_as_2d(self.x)
-    y = _cqerw_as_2d(self.y)
-    b = _cqerw_as_2d(self.b)
-    gx = np.asarray(getattr(self, "gx", []), dtype=float).reshape(-1)
-    gy = np.asarray(getattr(self, "gy", []), dtype=float).reshape(-1)
-    gb = np.asarray(getattr(self, "gb", []), dtype=float).reshape(-1)
-    columns = {
-        "raw_directional_distance": _cqerw_ddf_raw_distance(self),
-        "directional_distance": distance,
-    }
-    scores = []
-    for j, g in enumerate(gx[:x.shape[1]]):
-        if g > 0:
-            projected = x[:, j] - distance * g
-            te = _cqerw_ratio(projected, x[:, j])
-            columns[f"inefficiency_x_{j}"] = distance * g
-            columns[f"TE_x_{j}"] = te
-            scores.append(te)
-    for k, g in enumerate(gy[:y.shape[1]]):
-        if g > 0:
-            projected = y[:, k] + distance * g
-            te = _cqerw_ratio(y[:, k], projected)
-            columns[f"inefficiency_y_{k}"] = distance * g
-            columns[f"TE_y_{k}"] = te
-            scores.append(te)
-    for l, g in enumerate(gb[:b.shape[1]]):
-        if g > 0:
-            projected = b[:, l] - distance * g
-            te = _cqerw_ratio(projected, b[:, l])
-            columns[f"inefficiency_b_{l}"] = distance * g
-            columns[f"TE_b_{l}"] = te
-            scores.append(te)
-    if scores:
-        columns["TE"] = np.nanmin(np.column_stack(scores), axis=1)
-    else:
-        columns["TE"] = np.full_like(distance, np.nan, dtype=float)
-    return pd.DataFrame(columns)
+    return directional_efficiency_components(
+        _cqerw_ddf_raw_distance(self), self.x, self.y, self.b,
+        self.gx, self.gy, self.gb,
+    )
 
 
-def _cqerw_ddf_get_technical_efficiency_components(self):
-    """Return deterministic weak DDF efficiency components."""
+def _cqerw_ddf_get_quantile_components(self):
+    """Return signed distances and untrimmed ratios to the fitted quantile."""
     comp = _cqerw_ddf_components(self)
-    self.TE = comp["TE"].to_numpy(dtype=float)
-    return comp
+    return comp.rename(columns={name: name.replace("TE", "quantile_ratio", 1)
+                                for name in comp if name.startswith("TE")})
 
 
-def _cqerw_ddf_get_technical_efficiency(self):
-    """Return binding deterministic weak DDF efficiency."""
-    return self.get_technical_efficiency_components()["TE"].to_numpy(dtype=float)
+def _cqerw_ddf_get_quantile_ratio(self):
+    return self.get_quantile_components()["quantile_ratio"].to_numpy(dtype=float)
+
+
+def _cqerw_get_technical_efficiency_components(self, method=RED_QLE,
+                                              distribution="half_normal", kde_bandwidth=None,
+                                              residual_location="estimate", residual_scale="model"):
+    """Denoise the additive quantile/expectile fit under stated error assumptions.
+
+    A common shift connects the fitted surface to the efficient frontier.
+    Quantile regression alone does not identify this stochastic efficiency.
+    residual_scale='log_ratio' explicitly selects the multiplicative extension.
+    """
+    from .StoNED import StoNED
+    self.stoned = StoNED(self, distribution=distribution, kde_bandwidth=kde_bandwidth,
+                         residual_location=residual_location, residual_scale=residual_scale)
+    result = self.stoned.get_technical_efficiency_components(method)
+    if residual_scale == "model":
+        alpha = np.zeros(len(self.x)) if self.rts == RTS_CRS else _cqerw_as_1d(self.get_alpha())
+        shifted_alpha = alpha + self.stoned.frontier_shift
+        tolerance = 1e-7 * max(1., float(np.std(self.get_residual())), abs(self.stoned.frontier_shift))
+        # In the CQR classes VRS and VRS1 both use a free intercept.
+        rts_ok = self.rts != RTS_CRS or bool(np.all(np.abs(shifted_alpha) <= tolerance))
+        margin = shifted_alpha + _cqerw_as_2d(self.x) @ _cqerw_as_2d(self.get_beta()).T
+        disposal_margin = margin if self.fun == FUN_PROD else -margin
+        disposal_ok = bool(disposal_margin.min() >= -tolerance)
+        self.stoned.diagnostics.update(
+            first_stage_rts=self.rts, rts_preserved=rts_ok,
+            weak_disposability_preserved=disposal_ok,
+            minimum_disposal_margin=float(disposal_margin.min()),
+            minimum_shifted_intercept=float(shifted_alpha.min()),
+            maximum_shifted_intercept=float(shifted_alpha.max()),
+            disposal_scope="technology_component_on_observed_input_hull",
+        )
+        if not rts_ok:
+            warnings.warn("The additive frontier shift changes the first-step RTS restriction.",
+                          RuntimeWarning, stacklevel=2)
+        if not disposal_ok:
+            warnings.warn("The shifted planes violate weak disposability on the observed input hull.",
+                          RuntimeWarning, stacklevel=2)
+    self.TE = result["TE"].to_numpy(dtype=float)
+    return result
+
+
+def _cqerw_get_technical_efficiency(self, method=RED_QLE, distribution="half_normal",
+                                    kde_bandwidth=None, residual_location="estimate",
+                                    residual_scale="model"):
+    """Return denoised efficiency ratios without clipping invalid coordinates."""
+    return self.get_technical_efficiency_components(
+        method, distribution=distribution, kde_bandwidth=kde_bandwidth,
+        residual_location=residual_location, residual_scale=residual_scale,
+    )["TE"].to_numpy(dtype=float)
 
 
 for _cls in [CQRweak, CERweak, CQRweakG, CERweakG]:
     _cls.get_frontier = _cqerw_get_frontier
+    _cls.get_quantile_ratio = _cqerw_get_quantile_ratio
+    _cls.get_quantile_components = _cqerw_get_quantile_components
     _cls.get_technical_efficiency = _cqerw_get_technical_efficiency
     _cls.get_technical_efficiency_components = _cqerw_get_technical_efficiency_components
 
 for _cls in [CQRDDFweak, CERDDFweak, CQRDDFweakG, CERDDFweakG]:
     _cls.get_directional_distance = _cqerw_ddf_get_directional_distance
-    _cls.get_technical_efficiency = _cqerw_ddf_get_technical_efficiency
-    _cls.get_technical_efficiency_components = _cqerw_ddf_get_technical_efficiency_components
-
+    _cls.get_quantile_ratio = _cqerw_ddf_get_quantile_ratio
+    _cls.get_quantile_components = _cqerw_ddf_get_quantile_components
+    _cls.get_technical_efficiency = _cqerw_get_technical_efficiency
+    _cls.get_technical_efficiency_components = _cqerw_get_technical_efficiency_components

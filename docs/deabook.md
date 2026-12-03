@@ -22,12 +22,14 @@ The `sent` (specification) string convention used throughout the package is:
 | Model family | `sent` form | Example |
 | --- | --- | --- |
 | Standard (no bad outputs) | `"inputs=outputs"` | `"K L E=Y"` |
-| Weak disposability (bad outputs) | `"inputs=outputs:undesirable"` | `"K L E=Y:CO2"` |
+| Bad outputs (disposability depends on the model) | `"inputs=outputs:undesirable"` | `"K L E=Y:CO2"` |
 | Material balance | `"in_np + in_p = out_np + out_p : undesirable"` | see `deabook.DEAmb.MB` |
 
 ---
 
-## `deabook.DEA` — standard models (no undesirable outputs)
+## `deabook.DEA` — standard models
+
+`sbm` and `sddf` also accept undesirable outputs under strong disposability.
 
 ::: deabook.DEA.ccr
 
@@ -63,10 +65,6 @@ bad outputs.
 ::: deabook.DEAweak.ddf
 
 ::: deabook.DEAweak.nddf
-
-::: deabook.DEAweak.sbmu
-
-::: deabook.DEAweak.sddf
 
 The following three are *dynamic* (panel) environmental-productivity indices;
 they take `id` / `year` / `tech` instead of `evalindex` / `refindex`:

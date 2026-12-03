@@ -341,8 +341,7 @@ def prepare_dea_data(
     PreparedData
         Numeric matrices and original index labels.
     """
-    if not isinstance(dataframe, pd.DataFrame):
-        raise TypeError("dataframe/data must be a pandas.DataFrame.")
+    tools.assert_unique_index(dataframe)
     spec = parse_dea_formula(formula, input_side=input_side) if isinstance(formula, str) else formula
     if not isinstance(spec, FormulaSpec):
         raise TypeError("formula must be a string or FormulaSpec.")
@@ -354,8 +353,6 @@ def prepare_dea_data(
             f"{missing}. Available columns: {list(dataframe.columns)}"
         )
 
-    if not dataframe.index.is_unique:
-        raise ValueError("DataFrame index must be unique; use reset_index(drop=True) before fitting.")
     eval_df = select_rows(dataframe, eval_query, "eval_query/evalindex")
     ref_df = select_rows(dataframe, ref_query, "ref_query/refindex")
     if eval_df.empty:
@@ -398,6 +395,7 @@ def prepare_dea_data(
 
 def select_rows(dataframe: pd.DataFrame, selector: str | None, name: str) -> pd.DataFrame:
     """Select rows using either pandas query or legacy ``column=[values]`` syntax."""
+    tools.assert_unique_index(dataframe)
     if selector is None:
         return dataframe.copy()
     if not isinstance(selector, str):
@@ -514,25 +512,17 @@ def validate_rts(rts: str, allowed: set[str] | None = None) -> str:
 
 
 # Solver fallback order used when no explicit solver is requested.
-# Mirrors the book's "mosek -> glpk -> appsi_highs -> cbc" guidance (Chapter 2).
-SOLVER_FALLBACK_CHAIN = ("mosek", "glpk", "appsi_highs", "cbc")
+# Prefer native HiGHS before its LP-only appsi interface so QPs can also solve.
+SOLVER_FALLBACK_CHAIN = ("mosek", "highs", "glpk", "appsi_highs", "cbc")
 
 # Per-session cache of solver usability. For example, mosek without a license
 # fails at solve time (not at ``available()``), so we record the failure once
 # and skip it for the remaining DMUs in a loop instead of retrying each time.
 _SOLVER_OK: dict[str, bool] = {}
 
-# Markers that an exception raised by ``solver.solve()`` means the *model* is
-# infeasible, not that the *solver* is broken.  appsi_highs, for example, raises
-# ``RuntimeError: A feasible solution was not found ...`` for an infeasible LP;
-# treating that as a broken solver poisons ``_SOLVER_OK`` and silently turns
-# every subsequent solve into ``unavailable`` (the NaN cascade in cross-period
-# Malmquist runs).  Licence / import / interface errors do NOT match these.
-_INFEASIBLE_MARKERS = (
-    "feasible solution was not found",
-    "no solution can be loaded",
-    "infeasible",
-)
+# Only explicit infeasibility messages identify an infeasible model. A generic
+# failure to load a solution can also indicate unboundedness or numeric errors.
+_INFEASIBLE_MARKERS = ("infeasible",)
 
 
 def _looks_like_infeasible_model(exc: Exception) -> bool:
@@ -571,7 +561,7 @@ def solve_pyomo_model(model: Any, config: SolverConfig | None = None, strict: bo
         results = manager.solve(model, tee=config.tee, opt=solver_name)
     else:
         # When no explicit solver is requested, try the documented fallback chain
-        # mosek -> glpk -> appsi_highs -> cbc. Note ``available()`` is not enough
+        # Note ``available()`` is not enough
         # for mosek: it reports available even without a license, failing only at
         # solve time. So we attempt the solve and fall through on any error.
         candidates = (
@@ -585,17 +575,37 @@ def solve_pyomo_model(model: Any, config: SolverConfig | None = None, strict: bo
         for name in candidates:
             if _SOLVER_OK.get(name) is False:
                 continue
-            solver = SolverFactory(name)
+            if name == "knitro":
+                from shutil import which
+
+                # Use the registered plugin when the legacy executable alias is absent.
+                native_name = name if which(name) else "knitroampl"
+            else:
+                native_name = name
+            solver = SolverFactory(native_name)
             available = False
             try:
                 available = bool(solver.available(exception_flag=False))
             except Exception:
                 available = False
+            if not available and name in ("knitro", "knitroampl"):
+                try:
+                    from amplpy import modules
+
+                    # AMPL modules ship knitro.exe; Pyomo expects knitroampl.
+                    # Loading also prepares the installed AMPL license environment.
+                    modules.load(["knitro"])
+                    solver = SolverFactory("knitroampl", executable=modules.find("knitro"))
+                    available = bool(solver.available(exception_flag=False))
+                except (ImportError, OSError, RuntimeError) as exc:
+                    last_exc = exc
             if not available:
                 _SOLVER_OK[name] = False
                 continue
             try:
-                results = solver.solve(model, tee=config.tee)
+                # Inspect termination before loading: HiGHS uses the same load
+                # exception for infeasibility, unboundedness and numeric errors.
+                results = solver.solve(model, tee=config.tee, load_solutions=False)
             except Exception as exc:
                 if _looks_like_infeasible_model(exc):
                     # The solver is usable; this particular model is infeasible.
@@ -604,16 +614,20 @@ def solve_pyomo_model(model: Any, config: SolverConfig | None = None, strict: bo
                     used_solver = name
                     _SOLVER_OK[name] = True
                     if strict:
-                        raise RuntimeError("Solver did not reach an optimal solution: model is infeasible.") from exc
+                        raise RuntimeError("Solver did not reach an optimal solution: infeasible.") from exc
                     return SolverOutcome(
                         status="infeasible",
                         termination_condition="infeasible",
                         ok=False,
                         raw=None,
                     )
-                # Unusable solver (missing license, broken interface, ...):
-                # record and fall through to the next candidate.
-                _SOLVER_OK[name] = False
+                # Unsupported expressions and numeric errors are model-specific;
+                # only missing dependencies/licenses disable later attempts.
+                message = str(exc).lower()
+                if isinstance(exc, (ImportError, FileNotFoundError)) or any(
+                    marker in message for marker in ("license", "licence", "not installed")
+                ):
+                    _SOLVER_OK[name] = False
                 last_exc = exc
                 continue
             used_solver = name
@@ -635,11 +649,13 @@ def solve_pyomo_model(model: Any, config: SolverConfig | None = None, strict: bo
     status = getattr(status_obj, "name", str(status_obj)).lower()
     termination = getattr(termination_obj, "name", str(termination_obj)).lower()
     ok = status_obj == SolverStatus.ok and termination_obj == TerminationCondition.optimal
+    if ok and not config.use_neos:
+        model.solutions.load_from(results)
     if strict and not ok:
         if termination_obj == TerminationCondition.infeasible:
-            detail = "The linear program is infeasible; check variables, signs, and reference set."
+            detail = "The model is infeasible; check variables, signs, and reference set."
         elif termination_obj == TerminationCondition.unbounded:
-            detail = "The linear program is unbounded; check model orientation and normalization constraints."
+            detail = "The model is unbounded; check model orientation and normalization constraints."
         else:
             detail = f"Solver status={status}, termination_condition={termination}."
         raise RuntimeError(f"Solver did not reach an optimal solution. {detail}")
@@ -800,8 +816,17 @@ class CNLSResultMixin(PyomoResultMixin):
 
     def _optimize_cnls_model(self, email=OPT_LOCAL, solver=OPT_DEFAULT, cet=None):
         """Solve the underlying CNLS Pyomo model using legacy status fields."""
+        self.problem_status, self.optimization_status = None, 0
+        category = cet if cet is not None else getattr(self, "cet", None)
+        if getattr(self, "_sparse_rules", None):
+            from .utils._g_common import optimize_sparse_model
+
+            self.problem_status, self.optimization_status = optimize_sparse_model(
+                self, email, category, solver
+            )
+            return
         self.problem_status, self.optimization_status = tools.optimize_model(
-            self._single_model(), email, cet if cet is not None else getattr(self, "cet", None), solver
+            self._single_model(), email, category, solver
         )
 
     def display_status(self):

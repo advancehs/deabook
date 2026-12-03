@@ -15,7 +15,7 @@ models use a `"in_np + in_p = out_np + out_p : undesirable"` form — see
   return the raw LP value `rho` (plus `objective_value`); you convert `rho` to an
   efficiency according to the chosen direction (e.g. output direction
   `E = 1/(1+rho)`, input direction `E = 1-rho`).
-- `DEA.sbm` / `DEA.sddf` / `DEAweak.sbmu` / `DEAweak.sddf` return `rho` /
+- `DEA.sbm` / `DEA.sddf` return `rho` /
   `objective_value` together with per-variable `slack_*` columns.
 
 ### How do I choose the solver?
@@ -37,13 +37,13 @@ model over periods under a chosen reference technology (`contemporary`,
 `sequential`, `window`, `global`) and returns a long `DataFrame` (`.solve()`) or
 a wide DMU×year table (`.pivot()`).
 
-### What is the difference between `DEA.sddf` and `DEAweak.sddf`?
+### Which slack-based models support undesirable outputs?
 
-`DEA.sddf` is the Färe & Grosskopf (2010) slack-based directional distance
-function **without** undesirable outputs. `DEAweak.sddf` is the Pham & Zelenyuk
-(2018) extension that adds a bad-output slack under joint weak disposability.
-Their `sent` must match: `DEA.sddf` rejects a `:`-separated bad part, and
-`DEAweak.sddf` requires one.
+`DEA.sbm` and `DEA.sddf` both accept `"inputs=outputs:undesirable"`.
+They treat undesirable outputs as input-like quantities under strong
+disposability, and return `slack_b_*` alongside input and output slacks.
+They accept CRS or VRS1, not the VRS2 weak-disposability variant. For joint
+weak disposability, use `DEAweak.ddf`, `nddf`, or `ushephard`.
 
 ### Where do I report bugs or request features?
 

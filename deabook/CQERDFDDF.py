@@ -123,7 +123,7 @@ class CQR:
             email (string): The email address for remote optimization. It will optimize locally if OPT_LOCAL is given.
             solver (string): The solver chosen for optimization. It will optimize with default solver if OPT_DEFAULT is given.
         """
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.problem_status, self.optimization_status = tools.optimize_model(
             self.__model__, email, self.cet, solver)
 
@@ -496,7 +496,7 @@ class CQRDDF(CQR):
             email (string): The email address for remote optimization. It will optimize locally if OPT_LOCAL is given.
             solver (string): The solver chosen for optimization. It will optimize with default solver if OPT_DEFAULT is given.
         """
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.problem_status, self.optimization_status = tools.optimize_model(
             self.__model__, email, CET_ADDI, solver)
 
@@ -796,7 +796,7 @@ class CQRG:
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
         if type(self.z) != type(None):
             model1 = CQERZG1.CQRZG1(
@@ -877,7 +877,7 @@ class CQRG:
                     self.active[i, j] = 1
             if activetmp > activetmp1:
                 activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
     def display_status(self):
         """Display the status of problem"""
@@ -1032,7 +1032,7 @@ class CERG:
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
         if type(self.z) != type(None):
             model1 = CQERZG1.CERZG1(
@@ -1113,7 +1113,7 @@ class CERG:
                     self.active[i, j] = 1
             if activetmp > activetmp1:
                 activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
     def display_status(self):
         """Display the status of problem"""
@@ -1285,7 +1285,7 @@ class CQRDDFG:
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
         if type(self.z) != type(None):
             model1 = CQERDDFZG1.CQRDDFZG1(
@@ -1416,7 +1416,7 @@ class CQRDDFG:
                         self.active[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 
     def display_status(self):
@@ -1565,7 +1565,7 @@ class CERDDFG(CQRDDFG):
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Optimize the function by requested method"""
-        # TODO(error/warning handling): Check problem status after optimization
+        self.problem_status, self.optimization_status = None, 0
         self.t0 = time.time()
         if type(self.z) != type(None):
             model1 = CQERDDFZG1.CERDDFZG1(
@@ -1696,7 +1696,7 @@ class CERDDFG(CQRDDFG):
                         self.active[i, j] = 1
                 if activetmp > activetmp1:
                     activetmp1 = activetmp
-        return activetmp
+        return activetmp1
 
 # ---------------------------------------------------------------------------
 # Deterministic efficiency helpers for CQER/CER models
@@ -1895,4 +1895,3 @@ for _cls in [CQRDDF, CERDDF, CQRDDFG, CERDDFG]:
     _cls.get_directional_distance = _cqer_ddf_get_directional_distance
     _cls.get_technical_efficiency = _cqer_ddf_get_technical_efficiency
     _cls.get_technical_efficiency_components = _cqer_ddf_get_technical_efficiency_components
-

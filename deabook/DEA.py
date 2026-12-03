@@ -267,6 +267,7 @@ class _DdfRho(_PerDmuEnvelopmentModel):
     """
 
     def _add_decision_variables(self, model, actual_index):
+        # Cross-period observations may lie outside the reference technology.
         model.rho = Var(bounds=(None, None), doc=f"directional distance for DMU {actual_index}")
         model.lamda = Var(model.R, bounds=(0.0, None), doc="intensity variables")
 
@@ -326,7 +327,7 @@ def _radial_direction(sent, orient):
 # ---------------------------------------------------------------------------
 # Decoupled per-interface models.  Each subclasses ``_PerDmuEnvelopmentModel``
 # directly (like ``DDF``) and implements exactly one linear program, so the
-# convenience interfaces (``ccr``/``bcc``/``hyperbolic``/``ite``) no longer
+# convenience interfaces (``ccr``/``bcc``/``hb``/``ite``) no longer
 # route through the monolithic ``DEA`` class.  ``DEA`` itself is kept
 # unchanged for ``DEAweak`` / ``deabook.DEAModel`` / ``MQDEA``.
 # ---------------------------------------------------------------------------
@@ -341,8 +342,7 @@ class _RadialModel(_PerDmuEnvelopmentModel):
     """
 
     def _add_decision_variables(self, model, actual_index):
-        bounds = (0.0, None)  # Cross-reference distances may exceed in-sample bounds.
-        model.rho = Var(bounds=bounds, doc=f"efficiency for DMU {actual_index}")
+        model.rho = Var(bounds=(0.0, None), doc=f"efficiency for DMU {actual_index}")
         model.lamda = Var(model.R, bounds=(0.0, None), doc="intensity variables")
 
     def _add_objective(self, model):
@@ -453,7 +453,7 @@ class Hyperbolic(_PerDmuEnvelopmentModel):
             return lhs >= y0 + model.rho * y0
         return output_rule
 
-    # No ``_efficiency_columns`` override: ``hyperbolic`` reports the raw LP
+    # No ``_efficiency_columns`` override: ``hb`` reports the raw LP
     # value ``rho`` only.  Chapter 3 derives the efficiency from ``rho``
     # according to the model -- CRS: te = sqrt(rho); VRS: tei = 1 - rho on the
     # input side and teo = 1 / (1 + rho) on the output side -- because a single
@@ -500,7 +500,7 @@ def bcc(data, sent, orient="oo", evalindex=None, refindex=None):
     return BCC(data, sent, orient=orient, evalindex=evalindex, refindex=refindex)
 
 
-def hyperbolic(data, sent, rts=RTS_CRS, evalindex=None, refindex=None):
+def hb(data, sent, rts=RTS_CRS, evalindex=None, refindex=None):
     """Hyperbolic distance function: shrink all inputs and expand all outputs.
 
     Returns :class:`Hyperbolic`, a self-contained model with ``gy`` and ``gx``
@@ -552,7 +552,7 @@ def ddf(data, sent, gy=[1], gx=[0], rts=RTS_CRS, evalindex=None, refindex=None):
     reports the raw LP value ``rho`` rather than an efficiency column; the
     efficiency follows from the chosen direction (see Chapter 3).  This is the
     only interface of the five that needs the direction vectors ``gy``/``gx``;
-    ``ccr``/``bcc``/``hyperbolic``/``ite`` derive their direction internally
+    ``ccr``/``bcc``/``hb``/``ite`` derive their direction internally
     and therefore do not accept them.
 
     Parameters
@@ -658,19 +658,19 @@ def mq(data, id, year, sent="inputvar=outputvar", orient="oo",
     def build(work, years, t, w, year_col, email, solver):
         solve = lambda e, r, em, sv: _radial_distance(work, sent, orient, rts, e, r, em, sv)
         if t == GLOBAL:
-            # Pastor-Lovell (2005) global Malmquist: mqpi = MEFFCH x MTECHCH.
-            # MEFFCH is the *contemporary* efficiency change D^t/D^{t-1};
-            # MTECHCH is the best-practice-gap change
+            # Pastor-Lovell (2005) global Malmquist: MQ = EC x BPC.
+            # EC is the *contemporary* efficiency change D^t/D^{t-1};
+            # BPC is the best-practice-gap change
             #   BPG_t / BPG_{t-1},  BPG_t = D^G(x^t)/D^t(x^t).
             glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             bpg_frame = pd.DataFrame({id: work[id], "BPG": glob["D11"] / cont["D11"]}, index=work.index)
-            bpg_frame.attrs = cont.attrs.copy()
+            bpg_frame.attrs.update(glob.attrs)
             result = pd.DataFrame(index=work.index)
             result["D11"] = glob["D11"]
-            result["mqpi"] = glob["D11"] / _shift(glob, id, "D11")
-            result["MEFFCH"] = cont["D11"] / _shift(cont, id, "D11")
-            result["MTECHCH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
+            result["MQ"] = glob["D11"] / _shift(glob, id, "D11")
+            result["EC"] = cont["D11"] / _shift(cont, id, "D11")
+            result["BPC"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
             return result
 
         frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
@@ -692,12 +692,12 @@ def mqddf(data, id, year, sent="inputvar=outputvar", gy=[1], gx=[0],
                 glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
                 cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
                 bpg_frame = pd.DataFrame({id: work[id], "BPG": glob["D11"] / cont["D11"]}, index=work.index)
-                bpg_frame.attrs = cont.attrs.copy()
+                bpg_frame.attrs.update(glob.attrs)
                 result = pd.DataFrame(index=work.index)
                 result["D11"] = glob["D11"]
-                result["mqpi"] = glob["D11"] / _shift(glob, id, "D11")
-                result["MEFFCH"] = cont["D11"] / _shift(cont, id, "D11")
-                result["MTECHCH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
+                result["MQ"] = glob["D11"] / _shift(glob, id, "D11")
+                result["EC"] = cont["D11"] / _shift(cont, id, "D11")
+                result["BPC"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
                 return result
             frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             return pd.concat([frame[["D11", "D12", "D21"]], two_factor(frame, id, suffix="")], axis=1)
@@ -712,15 +712,28 @@ def mqddf(data, id, year, sent="inputvar=outputvar", gy=[1], gx=[0],
     return _make_model(data, id, year, tech, window, build, "mqddf", None, verbose)
 
 
+#: Column names (index, efficiency change, technical change) used by the
+#: energy-productivity interfaces ``ep`` / ``epddf``.  They mirror the EPI
+#: notation of Chapter 5 (eq-5-6/5-7, 5-10/5-11) and deliberately drop the
+#: Malmquist ``MQ``/``MEFFCH``/``MTECHCH`` names of Chapter 4.
+EPI_NAMES = ("EPI", "EPI_EFF", "EPI_TECH")
+
+
 def ep(data, id, year, sent="E K L=Y", rts=RTS_CRS,
        tech=CONTEMPORARY, window=3, verbose=False):
-    """能源专项谢泼德口径 Malmquist 指数，基于 :func:`ite`（单投入径向距离函数）。
+    """能源生产率指数（EPI）：能源专项谢泼德口径，构建于 :func:`ite`。
 
     与 :func:`mq` 结构相同，但底层距离函数由 `ccr`/`bcc` 径向距离替换为
     :func:`ite`：只缩减 `sent` 中的第一个投入（能源），其余投入与产出固定。
+    指数因此衡量的是能源专项生产率，而非全要素生产率，返回列也因此命名为
+    ``EPI``（能源生产率指数）、``EPI_EFF``（能源效率变化，效率追赶）与
+    ``EPI_TECH``（能源技术进步，前沿移动），不再沿用第 4 章的
+    ``MQ``/``MEFFCH``/``MTECHCH``。
+
     返回 :class:`~deabook.mqcore.MalmquistModel`，调用 ``.optimize(email,
     solver)`` 求解；``tech`` 取值同 :func:`mq`（`CONTEMPORARY`、``WINDOW``、
-    ``SEQUENTIAL``、`GLOBAL`）。
+    ``SEQUENTIAL``、`GLOBAL`）。全局技术下返回 ``D11`` 与
+    ``EPI``/``EPI_EFF``/``EPI_TECH``（Pastor–Lovell 分解）。
     """
     def build(work, years, t, w, year_col, email, solver):
         solve = lambda e, r, em, sv: _ite_distance(work, sent, rts, e, r, em, sv)
@@ -728,26 +741,28 @@ def ep(data, id, year, sent="E K L=Y", rts=RTS_CRS,
             glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             bpg_frame = pd.DataFrame({id: work[id], "BPG": glob["D11"] / cont["D11"]}, index=work.index)
-            bpg_frame.attrs = cont.attrs.copy()
+            bpg_frame.attrs.update(glob.attrs)
             result = pd.DataFrame(index=work.index)
             result["D11"] = glob["D11"]
-            result["mqpi"] = glob["D11"] / _shift(glob, id, "D11")
-            result["MEFFCH"] = cont["D11"] / _shift(cont, id, "D11")
-            result["MTECHCH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
+            result["EPI"] = glob["D11"] / _shift(glob, id, "D11")
+            result["EPI_EFF"] = cont["D11"] / _shift(cont, id, "D11")
+            result["EPI_TECH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
             return result
         frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-        return pd.concat([frame[["D11", "D12", "D21"]], two_factor(frame, id, suffix="")], axis=1)
+        return pd.concat([frame[["D11", "D12", "D21"]],
+                          two_factor(frame, id, suffix="", names=EPI_NAMES)], axis=1)
 
     return _make_model(data, id, year, tech, window, build, "ep", None, verbose)
 
 
 def epddf(data, id, year, sent="K L E=Y", gy=[0], gx=[0, 0, 1],
           rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False):
-    """能源专项方向距离口径 Malmquist 指数，基于 :func:`ddf`（能源投入方向）。
+    """能源生产率指数（EPI）：能源专项方向距离口径，基于 :func:`ddf`。
 
     与 :func:`mqddf` 结构相同，但方向向量固定为能源投入方向 `gx=[0,0,1]`、
     `gy=[0]`（只缩减能源、其余不变），底层距离函数由 :func:`ddf` 给出并按
-    $EE=1-\\rho$ 转换为效率。返回
+    $EE=1-\\rho$ 转换为效率。返回列同 :func:`ep`：``EPI``、``EPI_EFF``
+    （能源效率变化）与 ``EPI_TECH``（能源技术进步）。返回
     :class:`~deabook.mqcore.MalmquistModel`，调用 ``.optimize(email, solver)``
     求解。
     """
@@ -757,15 +772,16 @@ def epddf(data, id, year, sent="K L E=Y", gy=[0], gx=[0, 0, 1],
             glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             bpg_frame = pd.DataFrame({id: work[id], "BPG": glob["D11"] / cont["D11"]}, index=work.index)
-            bpg_frame.attrs = cont.attrs.copy()
+            bpg_frame.attrs.update(glob.attrs)
             result = pd.DataFrame(index=work.index)
             result["D11"] = glob["D11"]
-            result["mqpi"] = glob["D11"] / _shift(glob, id, "D11")
-            result["MEFFCH"] = cont["D11"] / _shift(cont, id, "D11")
-            result["MTECHCH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
+            result["EPI"] = glob["D11"] / _shift(glob, id, "D11")
+            result["EPI_EFF"] = cont["D11"] / _shift(cont, id, "D11")
+            result["EPI_TECH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
             return result
         frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-        return pd.concat([frame[["D11", "D12", "D21"]], two_factor(frame, id, suffix="")], axis=1)
+        return pd.concat([frame[["D11", "D12", "D21"]],
+                          two_factor(frame, id, suffix="", names=EPI_NAMES)], axis=1)
 
     return _make_model(data, id, year, tech, window, build, "epddf", None, verbose)
 
@@ -802,9 +818,11 @@ def mqrd(data, id, year, sent="inputvar=outputvar", orient="oo",
          tech=CONTEMPORARY, window=3, verbose=False):
     """Ray & Desli (1997) decomposition, via ccr AND bcc.
 
-    ``EFFCH`` is VRS efficiency change and ``TECHCH_RD`` uses VRS cross-period
-    distances. ``SCALECH_RD`` completes the three-factor CRS Malmquist split:
-    ``MQ = EFFCH * TECHCH_RD * SCALECH_RD``.
+    Keeps the CRS-based Malmquist index ``MQ`` but measures technical change on
+    the VRS frontier: ``MQ = EFFCH x TECHCH_RD x SECH``, where ``EFFCH`` is the
+    VRS pure efficiency change (= FGNZ ``PEFFCH``), ``TECHCH_RD`` the VRS
+    technical change, and ``SECH`` the VRS scale-change term.  Matches Stata
+    ``malmq2, rd``.
     """
     build = _two_tech_build(sent, orient, id, rd_decompose)
     return _make_model(data, id, year, tech, window, build, "mqrd", orient, verbose)
@@ -840,7 +858,8 @@ def gmqdecom(data, id, year, sent="inputvar=outputvar", orient="oo",
     Under ``tech=GLOBAL`` (the default) the global Malmquist index is decomposed
     the Pastor-Lovell way: ``PEFFCH`` (contemporary VRS efficiency change) x
     ``SEFFCH`` (contemporary scale-efficiency change) x ``TECHCH`` (best-practice-
-    gap change), with ``MQ = mqpi = PEFFCH * SEFFCH * TECHCH``.  The other three
+    gap change), with ``MQ = PEFFCH * SEFFCH * TECHCH`` and two-factor aliases
+    ``EC = PEFFCH * SEFFCH`` and ``BPC = TECHCH``.  The other three
     ``tech`` values give the FGNZ-style three-factor split against that
     reference set.
     """
@@ -886,7 +905,7 @@ def _gmqdecom_ddf(data, id, year, sent="inputvar=outputvar", gy=[1], gx=[0],
     with the ``rho`` -> efficiency conversion of Chapter 3 tbl-3-6) into the
     same three factors -- ``PEFFCH`` (contemporary VRS pure efficiency change),
     ``SEFFCH`` (scale efficiency change), ``TECHCH`` (best-practice-gap change)
-    -- plus ``MQ``/``MEFFCH``/``MTECHCH`` and ``mqpi``.
+    -- plus ``MQ`` and two-factor aliases ``EC``/``BPC`` under ``tech=GLOBAL``.
 
     Only a single direction is supported (``gx`` or ``gy`` active, not both).
     Defaults to ``tech=GLOBAL`` (the Pastor-Lovell frontier).
@@ -930,9 +949,10 @@ def _mqrd_ddf(data, id, year, sent="inputvar=outputvar", gy=[1], gx=[0],
               tech=CONTEMPORARY, window=3, verbose=False):
     """DDF-based Ray & Desli (1997) decomposition.
 
-    The DDF variant of :func:`mqrd`: ``EFFCH`` equals ``mqfgnz.ddf``'s
-    ``PEFFCH``; ``TECHCH_RD = MQ / EFFCH`` so the Malmquist index equals
-    ``mqfgnz.ddf``'s ``MQ``.  Only a single direction is supported.
+    The DDF variant of :func:`mqrd`: same structure (``MQ = EFFCH x
+    TECHCH_RD x SECH``, VRS-measured technical change) with the CRS and VRS
+    distances computed from directional distance functions.  Only a single
+    direction is supported.
     """
     _check_single_direction(gy, gx, "mqrd.ddf")
     build = _ddf_two_tech_build(sent, gy, gx, id, rd_decompose)
@@ -944,36 +964,36 @@ mqrd.ddf = _mqrd_ddf
 
 
 # --- static slacks-based measure (SBM) factory ---------------------------------
-def _sbm_sent_has_bad(sent):
-    """Return ``True`` if ``sent`` declares an undesirable-output component.
+def sbm(data, sent="inputvar=outputvar",
+        rts=RTS_VRS, evalindex=None, refindex=None):
+    """Non-oriented slacks-based measure (SBM), Tone (2001, 2003) (§8.3–§8.4).
 
-    The package ``sent`` convention is ``"inputs = outputs"`` or
-    ``"inputs = outputs : undesirable_outputs"``; an undesirable part exists iff
-    the sub-string after the first ``=`` contains a ``:``.
-    """
-    return len(parse_sent(sent).b) > 0
-
-
-def sbm(data, sent="inputvar=outputvar", gx=None, gy=None, gb=None,
-        rts=RTS_VRS1, evalindex=None, refindex=None):
-    """Static slacks-based measure (SBM) *without* undesirable outputs (§8.3).
-
-    Builds the Tone (2001) SBM efficiency model on the private
+    Builds the SBM efficiency model on the private
     :class:`~deabook.DEA._SBM` engine and returns the (unsolved) model object;
     call ``.optimize(email, solver)`` to solve and obtain the efficiency score
-    ``rho`` together with the per-variable ``slack_x_*`` / ``slack_y_*`` columns.
-    ``sent`` must declare only inputs and desirable outputs (no ``:``-separated
-    undesirable part) -- use :func:`DEAweak.sbmu` for the undesirable-output
-    version.
+    ``rho`` together with the per-variable ``slack_x_*`` / ``slack_y_*`` /
+    ``slack_b_*`` columns.
+
+    The model is **non-oriented**: every input, desirable-output and (when
+    declared) undesirable-output slack enters the objective, so no direction
+    vector is accepted.  Routing is decided by the ``sent`` expression:
+
+    * ``sent="K L=Y"`` -- only inputs and desirable outputs; the standard
+      Tone (2001) SBM without undesirable outputs (§8.3).
+    * ``sent="K L E=Y:CO2"`` -- a ``:``-separated undesirable-output part is
+      present; the Tone (2003) SBM with undesirable outputs kicks in and the bad
+      enters as an extra slack-excess dimension (§8.4).
+
+    Undesirable outputs are treated as bads-as-inputs under strong disposability;
+    the weak-disposability settings ``RTS_VRS1``/``RTS_VRS2`` of the chapter 6–7
+    models do not apply (``RTS_VRS1`` is accepted as a legacy alias for
+    ``RTS_VRS``).
 
     Args:
         data (pandas.DataFrame): Input-output data.
-        sent (str): ``"inputs = outputs"`` variable expression, e.g. ``"K L=Y"``.
-        gx (list, optional): Input slack direction (1 = slack enters objective).
-        gy (list, optional): Desirable-output slack direction.
-        gb (list, optional): Undesirable-output slack direction (ignored here,
-            since ``sbm`` models no undesirable output).
-        rts (str): ``RTS_CRS`` or ``RTS_VRS1``.
+        sent (str): ``"inputs = outputs"`` or ``"inputs = outputs : undesirable"``
+            variable expression, e.g. ``"K L=Y"`` or ``"K L E=Y:CO2"``.
+        rts (str): ``RTS_CRS`` or ``RTS_VRS``.
         evalindex (str, optional): Evaluated-sample filter.
         refindex (str, optional): Reference-sample filter.
 
@@ -981,50 +1001,48 @@ def sbm(data, sent="inputvar=outputvar", gx=None, gy=None, gb=None,
         deabook.DEA._SBM: An unsolved SBM model; call ``.optimize()`` on it.
 
     Example:
-        >>> m = sbm(data, sent="K L=Y", gy=[1], gx=[1, 1], rts=RTS_VRS1)
+        >>> m = sbm(data, sent="K L=Y", rts=RTS_VRS)
         >>> res = m.optimize(OPT_LOCAL, "highs")
+        >>> m2 = sbm(data, sent="K L E=Y:CO2", rts=RTS_VRS)
+        >>> res2 = m2.optimize(OPT_LOCAL, "highs")
     """
-    if _sbm_sent_has_bad(sent):
-        raise ValueError(
-            "DEA.sbm is for SBM *without* undesirable outputs, but the sent "
-            f"{sent!r} declares an undesirable-output component. Use DEAweak.sbmu "
-            "for the undesirable-output SBM (§8.4)."
-        )
-    kwargs = {}
-    if gx is not None:
-        kwargs["gx"] = gx
-    if gy is not None:
-        kwargs["gy"] = gy
-    if gb is not None:
-        kwargs["gb"] = gb
-    return _SBM(data, sent, rts=rts, evalindex=evalindex, refindex=refindex, **kwargs)
+    return _SBM(data, sent, rts=rts, evalindex=evalindex, refindex=refindex)
 
 
-def sddf(data, sent="inputvar=outputvar", gx=None, gy=None,
-         rts=RTS_VRS1, evalindex=None, refindex=None):
-    """Slack-based directional distance function (SD), Färe & Grosskopf (2010).
+def sddf(data, sent="inputvar=outputvar", gx=None, gy=None, gb=None,
+         rts=RTS_VRS, evalindex=None, refindex=None):
+    """Slack-based directional distance function (SD), Färe & Grosskopf (2010)
+    with the Pham & Zelenyuk (2018) undesirable-output extension.
 
-    Maximizes the *sum of absolute slacks* -- an independent slack per input and
-    per desirable output (§8.5.1) -- which is the translation-invariant
-    generalization of the Tone (2001) SBM measure and is strictly more
-    discriminating than the directional, hyperbolic and Farrell measures.
+    Maximizes the *sum of absolute slacks* -- an independent slack per input,
+    per desirable output and (when declared) per undesirable output -- which is
+    the translation-invariant generalization of the SBM measure and is strictly
+    more discriminating than the directional, hyperbolic and Farrell measures.
 
     Returns the (unsolved) :class:`~deabook.DEA._SDDF` model; call
     ``.optimize(email, solver)`` to obtain ``objective_value`` (the SD
     inefficiency = the sum of slacks) together with the per-variable
-    ``slack_x_*`` / ``slack_y_*`` columns.  ``sent`` must declare only inputs
-    and desirable outputs (no ``:``-separated undesirable part) -- use
-    :func:`DEAweak.sddf` for the undesirable-output extension of Pham & Zelenyuk
-    (2018, §8.5.2).
+    ``slack_x_*`` / ``slack_y_*`` / ``slack_b_*`` columns.
+
+    Routing is decided by the ``sent`` expression: ``"K L=Y"`` builds the
+    Färe-Grosskopf (2010) SD without undesirable outputs (§8.5.1); adding a
+    ``:``-separated part, e.g. ``"K L E=Y:CO2"``, switches to the Pham & Zelenyuk
+    (2018) bad-output extension (§8.5.2), in which the undesirable output enters
+    as an extra slack-excess dimension under strong disposability
+    (bads-as-inputs).  The ``gb`` argument below only takes effect when ``sent``
+    declares an undesirable output.
 
     Args:
         data (pandas.DataFrame): Input-output data.
-        sent (str): ``"inputs = outputs"`` variable expression, e.g. ``"K L=Y"``.
+        sent (str): ``"inputs = outputs"`` or ``"inputs = outputs : undesirable"``
+            variable expression, e.g. ``"K L=Y"`` or ``"K L E=Y:CO2"``.
         gx (list, optional): Input slack direction; a positive element marks the
             input as eligible for the input-excess slack.  Defaults to all inputs.
         gy (list, optional): Desirable-output slack direction.  Defaults to all
             outputs.
-        rts (str): ``RTS_CRS`` or ``RTS_VRS1``.
+        gb (list, optional): Undesirable-output slack direction; only used when
+            ``sent`` declares an undesirable output.  Defaults to all bads.
+        rts (str): ``RTS_CRS`` or ``RTS_VRS``.
         evalindex (str, optional): Evaluated-sample filter.
         refindex (str, optional): Reference-sample filter.
 
@@ -1032,21 +1050,18 @@ def sddf(data, sent="inputvar=outputvar", gx=None, gy=None,
         deabook.DEA._SDDF: An unsolved SDDF model; call ``.optimize()`` on it.
 
     Example:
-        >>> m = sddf(data, sent="K L=Y", rts=RTS_VRS1)
+        >>> m = sddf(data, sent="K L=Y", rts=RTS_VRS)
         >>> res = m.optimize(OPT_LOCAL, "highs")
+        >>> m2 = sddf(data, sent="K L E=Y:CO2", rts=RTS_VRS)
+        >>> res2 = m2.optimize(OPT_LOCAL, "highs")
     """
-    if _sbm_sent_has_bad(sent):
-        raise ValueError(
-            "DEA.sddf is the Färe-Grosskopf (2010) SD model *without* "
-            f"undesirable outputs, but the sent {sent!r} declares an "
-            "undesirable-output component. Use DEAweak.sddf for the "
-            "Pham-Zelenyuk (2018) bad-output extension (§8.5.2)."
-        )
     kwargs = {}
     if gx is not None:
         kwargs["gx"] = gx
     if gy is not None:
         kwargs["gy"] = gy
+    if gb is not None:
+        kwargs["gb"] = gb
     return _SDDF(data, sent, rts=rts, evalindex=evalindex, refindex=refindex, **kwargs)
 
 
@@ -1054,25 +1069,25 @@ def sddf(data, sent="inputvar=outputvar", gx=None, gy=None,
 # Private SBM engine.
 #
 # Folded in from the now-deleted ``deabook.SBM`` module so that the public API
-# is reached only through :func:`sbm` / :func:`DEAweak.sbmu` (the standalone
-# ``SBM`` class is intentionally no longer importable).
+# is reached only through :func:`sbm` (the standalone ``SBM`` class is
+# intentionally no longer importable).
 # ---------------------------------------------------------------------------
 
 class _SBM:
-    """Slacks-based measure DEA model.
+    """Non-oriented slacks-based measure (SBM) DEA model.
+
+    The Tone (2001) SBM *without* undesirable outputs and the Tone (2003) SBM
+    *with* undesirable outputs share this engine.  Both are **non-oriented**:
+    every input, desirable-output and (if declared) undesirable-output slack
+    enters the objective, so no direction vector is needed.  The fractional
+    program is solved in its Charnes-Cooper linearized form.
 
     Args:
         data (pandas.DataFrame): Input-output data.
         sent (str): Variable expression using the package convention
             ``"inputs = outputs"`` or ``"inputs = outputs : undesirable_outputs"``.
             Examples: ``"K L = Y"`` and ``"K L E = Y : CO2"``.
-        gy (list): Desirable-output direction vector. A positive element means
-            that the corresponding desirable output is adjusted upward.
-        gx (list): Input direction vector. A positive element means that the
-            corresponding input is adjusted downward.
-        gb (list): Undesirable-output direction vector. A positive element
-            means that the corresponding undesirable output is adjusted downward.
-        rts (str): ``RTS_CRS`` or ``RTS_VRS1``.
+        rts (str): ``RTS_CRS`` or ``RTS_VRS``.
         evalindex (str, optional): Evaluated-sample filter such as
             ``"Year=[2010]"``. Defaults to all observations.
         refindex (str, optional): Reference-sample filter such as
@@ -1083,10 +1098,7 @@ class _SBM:
         self,
         data,
         sent,
-        gy=[1],
-        gx=[0],
-        gb=[1],
-        rts=RTS_VRS1,
+        rts=RTS_VRS,
         evalindex=None,
         refindex=None,
     ):
@@ -1096,32 +1108,17 @@ class _SBM:
         self.evalindex = evalindex
         self.refindex = refindex
 
-        if self.rts not in {RTS_CRS, RTS_VRS1}:
-            raise ValueError("rts must be RTS_CRS or RTS_VRS1.")
+        if self.rts not in {RTS_CRS, RTS_VRS, RTS_VRS1}:
+            raise ValueError(
+                "rts must be RTS_CRS or RTS_VRS.  This model treats undesirable "
+                "outputs as bads-as-inputs under strong disposability, so the "
+                "weak-disposability settings RTS_VRS1/RTS_VRS2 of the chapter 6-7 "
+                "models have no counterpart here (RTS_VRS1 is still accepted as a "
+                "legacy alias for RTS_VRS)."
+            )
 
         self.formula = parse_sent(sent)
         self.xcol, self.ycol, self.bcol = self.formula.x, self.formula.y, self.formula.b
-        self.direction_spec = build_direction_spec(
-            gx,
-            gy,
-            gb if self.bcol else [],
-            num_inputs=len(self.xcol),
-            num_outputs=len(self.ycol),
-            num_bad_outputs=len(self.bcol),
-            allow_bad_direction=True,
-        )
-        self.gx = self.direction_spec.gx
-        self.gy = self.direction_spec.gy
-        self.gb = self.direction_spec.gb
-
-        self.input_oriented = sum(self.gx) >= 1 and sum(self.gy) == 0 and sum(self.gb) == 0
-        self.output_oriented = sum(self.gy) >= 1 and sum(self.gx) == 0 and sum(self.gb) == 0
-        self.unoutput_oriented = sum(self.gb) >= 1 and sum(self.gx) == 0 and sum(self.gy) == 0
-        self.hyper_orientedyx = sum(self.gx) >= 1 and sum(self.gy) >= 1 and sum(self.gb) == 0
-        self.hyper_orientedyb = sum(self.gb) >= 1 and sum(self.gy) >= 1 and sum(self.gx) == 0
-        self.hyper_orientedxb = sum(self.gb) >= 1 and sum(self.gx) >= 1 and sum(self.gy) == 0
-        self.hyper_orientedyxb = sum(self.gb) >= 1 and sum(self.gx) >= 1 and sum(self.gy) >= 1
-        self.direction = _direction_name(self.gx, self.gy, self.gb)
 
         prepared = prepare_dea_data(
             data,
@@ -1147,9 +1144,10 @@ class _SBM:
         self.num_inputs = len(self.xcol)
         self.num_outputs = len(self.ycol)
         self.num_unoutputs = len(self.bcol)
-        self.x_active = [j for j, item in enumerate(self.gx) if item > 0]
-        self.y_active = [k for k, item in enumerate(self.gy) if item > 0]
-        self.b_active = [h for h, item in enumerate(self.gb) if item > 0]
+        # 非导向 SBM：所有投入、期望产出与非期望产出的松弛一律进入目标函数。
+        self.x_active = list(range(self.num_inputs))
+        self.y_active = list(range(self.num_outputs))
+        self.b_active = list(range(self.num_unoutputs))
 
         self.__modeldict = {}
         self.results = None
@@ -1175,38 +1173,20 @@ class _SBM:
         y0 = self.y[current_dmu_range_index]
         b0 = None if self.b is None else self.b[current_dmu_range_index]
 
-        if self.x_active and (self.y_active or self.b_active):
-            model.t = Var(bounds=(1e-9, None), doc=f"Charnes-Cooper variable for DMU {actual_index}")
-            model.sx = Var(model.AX, bounds=(0.0, None), doc="transformed input slacks")
-            model.sy = Var(model.AY, bounds=(0.0, None), doc="transformed desirable-output slacks")
-            model.sb = Var(model.AB, bounds=(0.0, None), doc="transformed undesirable-output slacks")
-            model.objective = Objective(rule=self.__ratio_objective_rule(x0), sense=minimize)
-            model.cctrans = Constraint(rule=self.__cctrans_rule(y0, b0))
-            model.input = Constraint(model.J, rule=self.__ratio_input_rule(current_dmu_range_index))
-            model.output = Constraint(model.K, rule=self.__ratio_output_rule(current_dmu_range_index))
-            model.unoutput = Constraint(model.L, rule=self.__ratio_unoutput_rule(current_dmu_range_index))
-            if self.rts == RTS_VRS1:
-                model.vrs = Constraint(rule=self.__ratio_vrs_rule())
-            model._sbm_model_type = "ratio"
-        elif self.x_active:
-            model.sx = Var(model.AX, bounds=(0.0, None), doc="input slacks")
-            model.objective = Objective(rule=self.__input_only_objective_rule(x0), sense=minimize)
-            model.input = Constraint(model.J, rule=self.__input_only_input_rule(current_dmu_range_index))
-            model.output = Constraint(model.K, rule=self.__input_only_output_rule(current_dmu_range_index))
-            model.unoutput = Constraint(model.L, rule=self.__input_only_unoutput_rule(current_dmu_range_index))
-            if self.rts == RTS_VRS1:
-                model.vrs = Constraint(rule=self.__standard_vrs_rule())
-            model._sbm_model_type = "input_only"
-        else:
-            model.sy = Var(model.AY, bounds=(0.0, None), doc="desirable-output slacks")
-            model.sb = Var(model.AB, bounds=(0.0, None), doc="undesirable-output slacks")
-            model.objective = Objective(rule=self.__output_bad_only_objective_rule(y0, b0), sense=maximize)
-            model.input = Constraint(model.J, rule=self.__output_bad_only_input_rule(current_dmu_range_index))
-            model.output = Constraint(model.K, rule=self.__output_bad_only_output_rule(current_dmu_range_index))
-            model.unoutput = Constraint(model.L, rule=self.__output_bad_only_unoutput_rule(current_dmu_range_index))
-            if self.rts == RTS_VRS1:
-                model.vrs = Constraint(rule=self.__standard_vrs_rule())
-            model._sbm_model_type = "output_bad_only"
+        # Non-oriented SBM: the Charnes-Cooper-transformed ratio program, with
+        # every input / desirable-output / undesirable-output slack entering the
+        # objective (no orientation switch).
+        model.t = Var(bounds=(1e-9, None), doc=f"Charnes-Cooper variable for DMU {actual_index}")
+        model.sx = Var(model.AX, bounds=(0.0, None), doc="transformed input slacks")
+        model.sy = Var(model.AY, bounds=(0.0, None), doc="transformed desirable-output slacks")
+        model.sb = Var(model.AB, bounds=(0.0, None), doc="transformed undesirable-output slacks")
+        model.objective = Objective(rule=self.__ratio_objective_rule(x0), sense=minimize)
+        model.cctrans = Constraint(rule=self.__cctrans_rule(y0, b0))
+        model.input = Constraint(model.J, rule=self.__ratio_input_rule(current_dmu_range_index))
+        model.output = Constraint(model.K, rule=self.__ratio_output_rule(current_dmu_range_index))
+        model.unoutput = Constraint(model.L, rule=self.__ratio_unoutput_rule(current_dmu_range_index))
+        if self.rts in (RTS_VRS, RTS_VRS1):
+            model.vrs = Constraint(rule=self.__ratio_vrs_rule())
 
         return model
 
@@ -1256,67 +1236,6 @@ class _SBM:
             return sum(model.lamda[r] for r in model.R) == model.t
         return vrs_rule
 
-    def __input_only_objective_rule(self, x0):
-        def objective_rule(model):
-            return 1 - sum(model.sx[j] / x0[j] for j in model.AX) / len(self.x_active)
-        return objective_rule
-
-    def __input_only_input_rule(self, current_dmu_range_index):
-        def input_rule(model, j):
-            lhs = sum(model.lamda[r] * self.xref[r][j] for r in model.R)
-            rhs = self.x[current_dmu_range_index][j]
-            if j in self.x_active:
-                return lhs + model.sx[j] == rhs
-            return lhs <= rhs
-        return input_rule
-
-    def __input_only_output_rule(self, current_dmu_range_index):
-        def output_rule(model, k):
-            return sum(model.lamda[r] * self.yref[r][k] for r in model.R) >= self.y[current_dmu_range_index][k]
-        return output_rule
-
-    def __input_only_unoutput_rule(self, current_dmu_range_index):
-        def unoutput_rule(model, h):
-            return sum(model.lamda[r] * self.bref[r][h] for r in model.R) <= self.b[current_dmu_range_index][h]
-        return unoutput_rule
-
-    def __output_bad_only_objective_rule(self, y0, b0):
-        denom_count = len(self.y_active) + len(self.b_active)
-
-        def objective_rule(model):
-            y_term = sum(model.sy[k] / y0[k] for k in model.AY)
-            b_term = sum(model.sb[h] / b0[h] for h in model.AB) if self.bcol else 0.0
-            return 1 + (y_term + b_term) / denom_count
-        return objective_rule
-
-    def __output_bad_only_input_rule(self, current_dmu_range_index):
-        def input_rule(model, j):
-            return sum(model.lamda[r] * self.xref[r][j] for r in model.R) <= self.x[current_dmu_range_index][j]
-        return input_rule
-
-    def __output_bad_only_output_rule(self, current_dmu_range_index):
-        def output_rule(model, k):
-            lhs = sum(model.lamda[r] * self.yref[r][k] for r in model.R)
-            rhs = self.y[current_dmu_range_index][k]
-            if k in self.y_active:
-                return lhs - model.sy[k] == rhs
-            return lhs >= rhs
-        return output_rule
-
-    def __output_bad_only_unoutput_rule(self, current_dmu_range_index):
-        def unoutput_rule(model, h):
-            lhs = sum(model.lamda[r] * self.bref[r][h] for r in model.R)
-            rhs = self.b[current_dmu_range_index][h]
-            if h in self.b_active:
-                return lhs + model.sb[h] == rhs
-            return lhs <= rhs
-        return unoutput_rule
-
-    def __standard_vrs_rule(self):
-        def vrs_rule(model):
-            return sum(model.lamda[r] for r in model.R) == 1
-        return vrs_rule
-
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         """Solve each DMU's Pyomo model.
 
@@ -1364,39 +1283,24 @@ class _SBM:
         sx = np.zeros(len(self.xcol))
         sy = np.zeros(len(self.ycol))
         sb = np.zeros(len(self.bcol))
+        t_value = value(model.t)
         lamda = np.asarray([value(model.lamda[r]) for r in model.R], dtype=float)
         objective_value = value(model.objective)
         row = {
             "optimization_status": optimization_status,
-            "direction": self.direction,
             "objective_value": objective_value,
         }
 
-        if model._sbm_model_type == "ratio":
-            t_value = value(model.t)
-            lamda = clean_small_values(lamda / t_value)
-            for j in model.AX:
-                sx[j] = value(model.sx[j]) / t_value
-            for k in model.AY:
-                sy[k] = value(model.sy[k]) / t_value
-            for h in model.AB:
-                sb[h] = value(model.sb[h]) / t_value
-            row["rho"] = _clean_efficiency(objective_value)
-            row["t"] = t_value
-        elif model._sbm_model_type == "input_only":
-            lamda = clean_small_values(lamda)
-            for j in model.AX:
-                sx[j] = value(model.sx[j])
-            row["rho"] = _clean_efficiency(objective_value)
-        elif model._sbm_model_type == "output_bad_only":
-            lamda = clean_small_values(lamda)
-            for k in model.AY:
-                sy[k] = value(model.sy[k])
-            for h in model.AB:
-                sb[h] = value(model.sb[h])
-            phi = objective_value
-            row["rho"] = _clean_efficiency(np.nan if phi == 0 else 1 / phi)
-            row["phi"] = phi
+        # Charnes-Cooper back-transform: divide every transformed quantity by t.
+        lamda = clean_small_values(lamda / t_value)
+        for j in model.AX:
+            sx[j] = value(model.sx[j]) / t_value
+        for k in model.AY:
+            sy[k] = value(model.sy[k]) / t_value
+        for h in model.AB:
+            sb[h] = value(model.sb[h]) / t_value
+        row["rho"] = _clean_efficiency(objective_value)
+        row["t"] = t_value
 
         sx = clean_small_values(sx)
         sy = clean_small_values(sy)
@@ -1412,14 +1316,10 @@ class _SBM:
     def __empty_result_row(self, status):
         row = {
             "optimization_status": status,
-            "direction": self.direction,
             "objective_value": np.nan,
             "rho": np.nan,
+            "t": np.nan,
         }
-        if self.x_active and (self.y_active or self.b_active):
-            row["t"] = np.nan
-        if not self.x_active:
-            row["phi"] = np.nan
         for name in self.xcol:
             row[f"slack_x_{name}"] = np.nan
         for name in self.ycol:
@@ -1481,32 +1381,6 @@ class _SBM:
             self.__modeldict[actual_index].pprint()
 
 
-def _direction_name(gx, gy, gb):
-    has_x = sum(gx) >= 1
-    has_y = sum(gy) >= 1
-    has_b = sum(gb) >= 1
-
-    if has_x and not has_y and not has_b:
-        return "input_oriented"
-    if has_y and not has_x and not has_b:
-        return "output_oriented"
-    if has_b and not has_x and not has_y:
-        return "unoutput_oriented"
-    if has_x and has_y and not has_b:
-        return "hyper_orientedyx"
-    if has_y and has_b and not has_x:
-        return "hyper_orientedyb"
-    if has_x and has_b and not has_y:
-        return "hyper_orientedxb"
-    if has_x and has_y and has_b:
-        return "hyper_orientedyxb"
-    raise ValueError(
-        "gx, gy and gb must represent input_oriented, output_oriented, "
-        "unoutput_oriented, hyper_orientedyx, hyper_orientedyb, "
-        "hyper_orientedxb or hyper_orientedyxb direction."
-    )
-
-
 def _clean_efficiency(item):
     item = float(item)
     if abs(item) < 1e-10:
@@ -1539,7 +1413,7 @@ def _assert_optimized(result):
 # undesirable outputs under joint weak disposability of good and bad outputs, by
 # adding an independent bad-output slack to the SD objective (§8.5.2).  The two
 # public factories are :func:`sddf` (no undesirable outputs) and
-# :func:`DEAweak.sddf` (undesirable outputs); both build this private engine.
+# :func:`DEA.sddf` (undesirable outputs); both build this private engine.
 # ---------------------------------------------------------------------------
 
 class _SDDF:
@@ -1548,28 +1422,35 @@ class _SDDF:
     Args:
         data (pandas.DataFrame): Input-output data.
         sent (str): Variable expression ``"inputs = outputs"`` or
-            ``"inputs = outputs : undesirable_outputs"``.  Undesirable outputs
-            are required by :func:`DEAweak.sddf` and rejected by :func:`sddf`.
+            ``"inputs = outputs : undesirable_outputs"``.  When an undesirable
+            part is present, :func:`sddf` (i.e. :func:`DEA.sddf`) includes it as
+            an extra slack-excess dimension (Pham & Zelenyuk, 2018).
         gx (list, optional): Input slack direction; a positive element marks the
             input as eligible for the input-excess slack.  Defaults to all ones.
         gy (list, optional): Desirable-output slack direction.  Defaults to all
             ones.
         gb (list, optional): Undesirable-output slack direction.  Defaults to all
             ones (only used when ``sent`` declares undesirable outputs).
-        rts (str): ``RTS_CRS`` or ``RTS_VRS1``.
+        rts (str): ``RTS_CRS`` or ``RTS_VRS``.
         evalindex, refindex (str, optional): Evaluated / reference sample filters.
     """
 
     def __init__(self, data, sent, gx=None, gy=None, gb=None,
-                 rts=RTS_VRS1, evalindex=None, refindex=None):
+                 rts=RTS_VRS, evalindex=None, refindex=None):
         self.data = data
         self.sent = sent
         self.rts = rts
         self.evalindex = evalindex
         self.refindex = refindex
 
-        if self.rts not in {RTS_CRS, RTS_VRS1}:
-            raise ValueError("rts must be RTS_CRS or RTS_VRS1.")
+        if self.rts not in {RTS_CRS, RTS_VRS, RTS_VRS1}:
+            raise ValueError(
+                "rts must be RTS_CRS or RTS_VRS.  This model treats undesirable "
+                "outputs as bads-as-inputs under strong disposability, so the "
+                "weak-disposability settings RTS_VRS1/RTS_VRS2 of the chapter 6-7 "
+                "models have no counterpart here (RTS_VRS1 is still accepted as a "
+                "legacy alias for RTS_VRS)."
+            )
 
         self.formula = parse_sent(sent)
         self.xcol = self.formula.x
@@ -1649,7 +1530,7 @@ class _SDDF:
         model.output = Constraint(model.K, rule=self.__output_rule(current_dmu_range_index))
         if self.num_unoutputs:
             model.unoutput = Constraint(model.L, rule=self.__unoutput_rule(current_dmu_range_index))
-        if self.rts == RTS_VRS1:
+        if self.rts in (RTS_VRS, RTS_VRS1):
             model.vrs = Constraint(rule=lambda m: sum(m.lamda[r] for r in m.R) == 1)
         return model
 

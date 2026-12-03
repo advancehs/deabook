@@ -3,7 +3,7 @@
 本文档按模块详细说明 `deabook` 包中所有**公开接口**的类、方法、参数与返回值。
 
 > **接口风格说明**：从 0.0.11 起，所有静态效率模型都通过**模块级工厂函数**创建（如
-> `DEA.ccr`、`DEA.sddf`、`DEAweak.sddf`），工厂返回**未求解**的模型对象，再调用
+> `DEA.ccr`、`DEA.sddf`、`DEAweak.ddf`），工厂返回**未求解**的模型对象，再调用
 > `.optimize(email, solver)` 得到 `pandas.DataFrame`。旧版直接实例化的类
 > （`DEA.DEA`、`DEA.DDF`、`MQDEA`、`DEAweak.DDFweak2` 等）已移除，本文档只描述新接口。
 
@@ -124,21 +124,21 @@ DEA.ddf(data, sent, gy=[1], gx=[0], rts=RTS_CRS, evalindex=None, refindex=None)
 ```
 沿显式方向向量 `(gx, gy)` 移动。返回 `rho` / `objective_value`。效率换算：投入导向 `E=1-rho`，产出导向 `E=1/(1+rho)`，双向 `E_tei=1-rho`、`E_teo=1/(1+rho)`。
 
-### 2.6 `DEA.sbm` — 基于松弛的测度（SBM，无坏产出）
+### 2.6 `DEA.sbm` — 基于松弛的测度（SBM）
 
 ```python
-DEA.sbm(data, sent="inputvar=outputvar", gx=None, gy=None, gb=None,
+DEA.sbm(data, sent="inputvar=outputvar",
         rts=RTS_VRS1, evalindex=None, refindex=None)
 ```
-Tone (2001) SBM。返回 `rho` 及 `slack_x_*` / `slack_y_*` 列。`sent` **不能**含 `:` 分隔的坏产出（否则抛错，改用 `DEAweak.sbmu`）。
+Tone (2001) SBM。返回 `rho` 及 `slack_x_*` / `slack_y_*` 列。可在 `sent` 的 `:` 后声明坏产出，此时按类似投入的强可处置性建模，并返回 `slack_b_*`；支持 CRS、VRS1，不接受方向向量或 VRS2。
 
 ### 2.7 `DEA.sddf` — 基于松弛的方向距离函数（SD，Färe & Grosskopf 2010）
 
 ```python
-DEA.sddf(data, sent="inputvar=outputvar", gx=None, gy=None,
+DEA.sddf(data, sent="inputvar=outputvar", gx=None, gy=None, gb=None,
          rts=RTS_VRS1, evalindex=None, refindex=None)
 ```
-最大化各投入、各期望产出的独立绝对松弛之和。返回 `objective_value`（= 松弛和，即 SD 无效率）及 `slack_x_*` / `slack_y_*` 列；技术效率 `te = 1/(1+objective_value)`。`sent` **不能**含坏产出（否则抛错，改用 `DEAweak.sddf`）。
+最大化各投入、各期望产出的独立绝对松弛之和。返回 `objective_value`（= 松弛和，即 SD 无效率）及 `slack_x_*` / `slack_y_*` 列；技术效率 `te = 1/(1+objective_value)`。可在 `sent` 的 `:` 后声明坏产出，按类似投入的强可处置性追加松弛项并返回 `slack_b_*`；支持 CRS、VRS1。
 
 ---
 
@@ -180,25 +180,9 @@ DEAweak.nddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
 ```
 返回 `objective_value`（各变量 `beta` 的加权和）及各变量的 `beta_<变量名>` 列。
 
-### 3.5 `DEAweak.sbmu` — 基于松弛的测度（SBM，含坏产出）
+含坏产出的 SBM / SD 使用 `DEA.sbm` / `DEA.sddf`，其强可处置性假设见第 2.6、2.7 节。
 
-```python
-DEAweak.sbmu(data, sent="inputvar=outputvar:unoutputvar", gx=None, gy=None, gb=None,
-              rts=RTS_VRS1, evalindex=None, refindex=None)
-```
-Tone (2003/2010) 带坏产出的 SBM。返回 `rho` 及 `slack_x_*` / `slack_y_*` / `slack_b_*` 列。`sent` **必须**含 `:` 分隔的坏产出。
-
-### 3.6 `DEAweak.sddf` — SD 模型（含非期望产出，Pham & Zelenyuk 2018）
-
-```python
-DEAweak.sddf(data, sent="inputvar=outputvar:unoutputvar", gx=None, gy=None, gb=None,
-             rts=RTS_VRS1, evalindex=None, refindex=None)
-```
-在联合弱可处置性下追加非期望产出的松弛项。返回 `objective_value` 及 `slack_x_*` / `slack_y_*` / `slack_b_*` 列。`sent` **必须**含坏产出。
-
-> 注意：在联合弱可处置性下，仅产出无效率的 DMU 在弱模型中可能变为 SD 有效（扩张期望产出会同时要求扩张非期望产出，使其松弛最小）；只有各方面均被支配的 DMU 才会被判为无效率。这是**正确行为**，不是 bug。
-
-### 3.7 动态环境生产率指数（面板）
+### 3.5 动态环境生产率指数（面板）
 
 以下三个接口接受 `id` / `year` / `tech`（而非 `evalindex` / `refindex`），返回
 `MalmquistModel`，调用 `.optimize(email, solver)` 求解：
@@ -241,7 +225,7 @@ wide_df = p.pivot()        # 宽表：行=DMU，列=year，单元格=效率
 | `id` | DMU 标识列名 |
 | `year` | 时间/期变量列名 |
 | `sent` | 变量声明（同各工厂） |
-| `method` | 注入的静态效率工厂，如 `DEA.ccr`、`DEAweak.sddf`、`DEAmb.MB` |
+| `method` | 注入的静态效率工厂，如 `DEA.ccr`、`DEA.sddf`、`DEAmb.MB` |
 | `tech` | `contemporary` / `sequential` / `window` / `global` |
 | `window` | `tech=window` 时的窗口宽度（默认 3） |
 | `**method_kwargs` | 透传给 `method` 的额外参数（`orient`、`rts`、`gx`/`gy`/`gb`、`sx`/`sy`/`level` 等） |
@@ -276,14 +260,24 @@ DEA.epddf(data, id, year, sent="K L E=Y", gy=[0], gx=[0,0,1], ...)  # 能源专�
 
 ```python
 from deabook import DEAmb
+from deabook.constant import RTS_CRS, RTS_VRS, RTS_VRS1
 ```
 
 ```python
-DEAmb.MB(data, sent="inputvar_np + inputvar_p = outputvar_np + outputvar_p : unoutputvar",
-         sx=[[1,1,1],[1,1,1]], sy=[[1],[1]], level=5,
-         rts=RTS_VRS1, evalindex=None, refindex=None)
+data["s_CO2"] = data["CO2"] / data["F"]
+DEAmb.MB(data, sent="K L+F=E:CO2",
+         sx=[[0, 0, "s_CO2"]], sy=[[0]], level=3,
+         rts=RTS_CRS, evalindex=None, refindex=None)
 ```
 `.optimize(solver=OPT_DEFAULT, dmu="1")` 返回 `(DataFrame, info)` 二元组。
+
+非污染变量的物质系数必须为零；若变量携带所核算物质，应在 `sent` 中将其列入加号后的污染变量组。在 `DEAmb.MB` 中，`RTS_VRS` 与 `RTS_VRS1` 都加入参考权重和为1的约束；其他不支持的规模报酬参数会报错。
+
+`objective="emission"` 为默认排放模型；`objective="mixed"` 求解第九章的混合方向指标，返回 `rho`；`objective="ratio"` 求解 Hampf–Rødseth 比率模型，返回 `ratio` 及 A 情景的 `REM`。两个分式模型要求共同物质系数，使用 Charnes–Cooper 变换，并返回还原后的投入、产出、排放目标。它们不使用 `level` 与 `output_floor`。
+
+比率模型的 `ratio_output`、`ratio_bad` 指定分子产出和分母排放。`ratio_stage="F"` 固定投入并禁止减产，`"O"` 固定投入、允许调整产出，`"A"` 允许调整投入与产出；其余期望产出和排放固定为观测值。调用 `model.ratio_decomposition(solver="highs")` 可一次返回三个情景及 `REM=WRE*ARE*IRE`，同时报告目标产出。无界、不可行或只有不可达到的比率上界时，保留失败状态与缺失结果。
+
+`abatement={"CO2": "CO2_removed"}` 将净排放列对应到观测治理量列，未声明的污染物治理量为零。系数应与“净排放＋治理量”的产生量一致。排放模型返回治理增量、有效治理量及各阶段治理效率，`projection_balance()` 同时核对参考与目标守恒。可运行示例见 `deabook/example/chap9/chap 9.ipynb` 的教学数据单元。这些参数也可通过 `PANEL.tech(method=DEAmb.MB, ...)` 传入。
 
 面板变体（共享同一构造签名，额外要求 `year`）：`DEAmb.MBx`、`DEAmb.MBxy`、`DEAmb.MB2`。
 它们按投入 / 投入+产出端做物质平衡分解，等价类为 `MBx2`、`MBxy2`。
@@ -358,13 +352,13 @@ res = m.optimize(OPT_LOCAL, "highs")
 print(res[["rho", "objective_value"]])
 ```
 
-### 9.3 弱处置性 DEA（非期望产出）
+### 9.3 强处置性 SD（非期望产出）
 
 ```python
-from deabook import DEAweak
+from deabook import DEA
 
-# SD 模型（Pham & Zelenyuk 2018），含 CO2
-m = DEAweak.sddf(data, sent="K L E=Y:CO2", rts=RTS_VRS1)
+# SD 模型，CO2 按类似投入的强可处置性建模
+m = DEA.sddf(data, sent="K L E=Y:CO2", rts=RTS_VRS1)
 res = m.optimize(OPT_LOCAL, "highs")
 print(res[["objective_value", "slack_x_K", "slack_y_Y", "slack_b_CO2"]])
 ```
@@ -418,4 +412,6 @@ print(u)
 
 ## 2026-09-10 接口说明
 
-径向跨期距离允许超出样本内效率范围。输入DataFrame索引必须唯一；面板指数仅匹配相邻观测期，个体缺期保留NaN。窗口宽度必须为正整数，偶数宽度多出的一期放在未来侧，样本边界处截断。`mqrd`返回EFFCH、TECHCH_RD、SCALECH_RD、MQ；总指数为三项乘积。
+径向跨期距离允许超出样本内效率范围。输入 DataFrame 索引必须唯一；面板指数仅匹配面板中相邻的时期，个体缺期保留 NaN。窗口宽度必须为正整数，偶数宽度多出的一期放在未来侧，样本边界处截断。`mqrd` 返回 `EFFCH`、`TECHCH_RD`、`SECH`、`MQ`，同时保留 `SCALECH_RD` 作为 `SECH` 的兼容别名；总指数为三项乘积。
+
+面板及 Malmquist 对象保存输入数据副本，结果缓存按求解配置区分并返回副本。修改对象自身的 `data` 或方法参数后，使用 `.solve(force=True)` / `.optimize(force=True)` 重新计算。

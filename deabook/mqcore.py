@@ -47,8 +47,8 @@ def normalize_tech(tech: str) -> str:
 
 def normalize_window(window: int) -> int:
     """Return ``window`` as a full width (int, >= 1)."""
-    if isinstance(window, bool) or not isinstance(window, Integral) or window < 1:
-        raise ValueError(f"window must be a positive integer; got {window!r}.")
+    if isinstance(window, (bool, np.bool_)) or not isinstance(window, Integral) or window < 1:
+        raise ValueError(f"window must be a positive integer (full width); got {window!r}.")
     return int(window)
 
 
@@ -58,7 +58,7 @@ def reference_years(years: list, i: int, tech: str, window: int) -> list:
     Positional, so it works for non-integer or non-contiguous year labels.
 
     - ``CONTEMPORARY`` -> ``[years[i]]``                       (§3.4-3)
-    - ``WINDOW``       -> centred window; even widths have one extra future period  (§3.4-4)
+    - ``WINDOW``       -> full width; an even width extends further forward
     - ``SEQUENTIAL``   -> ``years[: i+1]``                     (§3.4-5)
     - ``GLOBAL``       -> all years                            (§3.4-6)
     """
@@ -71,9 +71,8 @@ def reference_years(years: list, i: int, tech: str, window: int) -> list:
         return list(years[: i + 1])
     if tech == WINDOW:
         width = normalize_window(window)
-        left = (width - 1) // 2
-        right = width // 2  # Even widths allocate the extra period to the future.
-        return list(years[max(0, i - left): min(count, i + right + 1)])
+        before, after = (width - 1) // 2, width // 2
+        return list(years[max(0, i - before): min(count, i + after + 1)])
     raise ValueError(f"Unsupported tech {tech!r}.")
 
 
@@ -87,13 +86,16 @@ def year_selector(year_col: str, values: list) -> str:
 
 def panel_years(data: pd.DataFrame, id: str, year: str) -> list:
     """Sorted unique years as *Python* scalars; raise on missing/empty panel."""
+    from .utils.tools import assert_unique_index
+
+    assert_unique_index(data)
+    if data.empty:
+        raise ValueError("Panel data must not be empty.")
     for column in (id, year):
         if column not in data.columns:
             raise ValueError(f"Column '{column}' not found in data.")
-    if data.empty or data[[id, year]].isna().any().any():
-        raise ValueError("Panel must be nonempty with nonmissing id and year.")
-    if not data.index.is_unique:
-        raise ValueError("DataFrame index must be unique; use reset_index(drop=True).")
+    if data[[id, year]].isna().any().any():
+        raise ValueError("Panel id and year must not be missing.")
     if data.duplicated(subset=[id, year]).any():
         raise ValueError(f"Duplicate ({id!r}, {year!r}) pairs in the panel.")
     return sorted(pd.Series(data[year]).drop_duplicates().tolist())
@@ -145,8 +147,9 @@ def build_distance_frame(
 
     out = pd.DataFrame(index=work.index)
     out[id_col] = work[id_col].values
-    out.attrs["periods"] = work[year_col].to_dict()
-    out.attrs["years"] = list(years)
+    out.attrs["_period_positions"] = work[year_col].map(
+        {period: i for i, period in enumerate(years)}
+    ).to_dict()
     for component, series_list in parts.items():
         if series_list:
             out[component] = pd.concat(series_list).reindex(work.index)
@@ -156,14 +159,13 @@ def build_distance_frame(
 
 
 def _shift(frame: pd.DataFrame, id: str, column: str) -> pd.Series:
-    """Previous-period value of ``column`` within each ``id`` group."""
+    """Previous adjacent panel-period value, retaining missing transitions."""
     shifted = frame.groupby(id, sort=False)[column].shift(1)
-    if "periods" in frame.attrs:
-        periods = pd.Series(frame.attrs["periods"]).reindex(frame.index)
-        years = frame.attrs["years"]
-        expected = periods.map(dict(zip(years[1:], years[:-1])))
+    positions = frame.attrs.get("_period_positions")
+    if positions is not None:
+        periods = pd.Series(positions).reindex(frame.index)
         previous = periods.groupby(frame[id], sort=False).shift(1)
-        shifted = shifted.where(previous.eq(expected) & expected.notna())
+        shifted = shifted.where(periods - previous == 1)
     return shifted
 
 
@@ -171,15 +173,24 @@ def _sqrt_clip(series: pd.Series) -> pd.Series:
     return np.sqrt(series.clip(lower=0))
 
 
-def two_factor(frame: pd.DataFrame, id: str, suffix: str = "") -> pd.DataFrame:
-    """Two-factor Malmquist decomposition (eq-4-4/4-5, 4-9/4-10, 4-22/4-24)."""
+def two_factor(frame: pd.DataFrame, id: str, suffix: str = "",
+               names: tuple = ("MQ", "MEFFCH", "MTECHCH")) -> pd.DataFrame:
+    """Two-factor Malmquist decomposition (eq-4-4/4-5, 4-9/4-10, 4-22/4-24).
+
+    ``names`` renames the three output columns ``(index, efficiency change,
+    technical change)``.  It defaults to the Malmquist names of Chapter 4; the
+    energy-productivity interfaces (:func:`~deabook.DEA.ep` and
+    :func:`~deabook.DEA.epddf`) pass ``("EPI", "EPI_EFF", "EPI_TECH")`` so that
+    their output is not confused with the Malmquist index.
+    """
+    index_name, eff_name, tech_name = names
     d11, d12, d21 = frame["D11"], frame["D12"], frame["D21"]
     d11_prev = _shift(frame, id, "D11")
     d21_prev = _shift(frame, id, "D21")
     out = pd.DataFrame(index=frame.index)
-    out[f"MQ{suffix}"] = _sqrt_clip((d12 / d11_prev) * (d11 / d21_prev))
-    out[f"MEFFCH{suffix}"] = d11 / d11_prev
-    out[f"MTECHCH{suffix}"] = _sqrt_clip((d12 / d11) * (d11_prev / d21_prev))
+    out[f"{index_name}{suffix}"] = _sqrt_clip((d12 / d11_prev) * (d11 / d21_prev))
+    out[f"{eff_name}{suffix}"] = d11 / d11_prev
+    out[f"{tech_name}{suffix}"] = _sqrt_clip((d12 / d11) * (d11_prev / d21_prev))
     return out
 
 
@@ -205,18 +216,32 @@ def fgnz_decompose(vrs: pd.DataFrame, crs: pd.DataFrame, id: str) -> pd.DataFram
 
 
 def rd_decompose(vrs: pd.DataFrame, crs: pd.DataFrame, id: str) -> pd.DataFrame:
-    """VRS technical change and the residual scale-change factor.
+    """Ray & Desli (1997) decomposition.
 
-    Keep CRS Malmquist productivity, but measure frontier movement with VRS
-    cross-period distances. Undefined VRS distances propagate to the split.
+    Keeps the **CRS**-based Malmquist index ``MQ`` (same value as FGNZ / the
+    standard index) but measures the technical-change factor on the **VRS**
+    frontier, as in Ray and Desli (1997, AER) and Stata ``malmq2, rd``:
+
+        ``MQ = EFFCH x TECHCH_RD x SECH``
+
+    with
+
+    - ``EFFCH``     ``= D^{t,v}(x^t,y^t) / D^{t-1,v}(x^{t-1},y^{t-1})``
+      (VRS pure efficiency change, identical to FGNZ ``PEFFCH``);
+    - ``TECHCH_RD`` ``= sqrt((D12^v/D11^v) x (D11^v_{prev}/D21^v_{prev}))``
+      (technical change measured on the VRS frontier);
+    - ``SECH``      ``= MQ / (EFFCH x TECHCH_RD)`` (VRS scale-change term);
+    - ``MQ``        CRS Malmquist index (equal to :func:`fgnz_decompose`'s
+      ``MQ`` and to ``DEA.mq``'s ``MQ``).
     """
-    crs_split = two_factor(crs, id)
-    vrs_split = two_factor(vrs, id)
+    v_tf = two_factor(vrs, id)
+    c_tf = two_factor(crs, id)
     out = pd.DataFrame(index=vrs.index)
-    out["EFFCH"] = vrs_split["MEFFCH"]
-    out["TECHCH_RD"] = vrs_split["MTECHCH"]
-    out["SCALECH_RD"] = crs_split["MQ"] / (out["EFFCH"] * out["TECHCH_RD"])
-    out["MQ"] = crs_split["MQ"]
+    out["EFFCH"] = v_tf["MEFFCH"]
+    out["TECHCH_RD"] = v_tf["MTECHCH"]
+    out["MQ"] = c_tf["MQ"]
+    out["SECH"] = out["MQ"] / (out["EFFCH"] * out["TECHCH_RD"])
+    out["SCALECH_RD"] = out["SECH"]  # Compatibility with the earlier public column name.
     return out
 
 
@@ -238,7 +263,7 @@ def pl_global_decompose(
 ) -> pd.DataFrame:
     """Pastor & Lovell (2005) three-factor decomposition of the *global* index.
 
-    Decomposes the global Malmquist index ``mqpi = D^G(x^t)/D^G(x^{t-1})`` into
+    Decomposes the global Malmquist index ``MQ = D^G(x^t)/D^G(x^{t-1})`` into
 
     - ``PEFFCH``  : contemporary VRS efficiency change
                    ``D^t,v(x^t) / D^{t-1,v}(x^{t-1})``;
@@ -247,9 +272,9 @@ def pl_global_decompose(
     - ``TECHCH``  : best-practice-gap change
                    ``BPG_t / BPG_{t-1}``, ``BPG_t = D^G(x^t)/D^t(x^t)``;
 
-    so that ``mqpi = PEFFCH * SEFFCH * TECHCH`` exactly, with
-    ``MEFFCH = PEFFCH * SEFFCH`` and ``MTECHCH = TECHCH`` matching the two-factor
-    Pastor-Lovell decomposition of :func:`two_factor` under ``GLOBAL``.
+    so that ``MQ = PEFFCH * SEFFCH * TECHCH`` exactly, with two-factor aliases
+    ``EC = PEFFCH * SEFFCH`` and ``BPC = TECHCH`` matching :func:`~deabook.DEA.mq`
+    under ``GLOBAL``.
     """
     v11, v11_prev = cont_vrs["D11"], _shift(cont_vrs, id, "D11")
     c11, c11_prev = cont_crs["D11"], _shift(cont_crs, id, "D11")
@@ -258,7 +283,7 @@ def pl_global_decompose(
     peffch = v11 / v11_prev
     seffch = (c11 / v11) / (c11_prev / v11_prev)
     bpg_frame = pd.DataFrame({id: cont_crs[id], "BPG": g11 / c11}, index=cont_crs.index)
-    bpg_frame.attrs = cont_crs.attrs.copy()
+    bpg_frame.attrs.update(cont_crs.attrs)
     techch = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
 
     out = pd.DataFrame(index=cont_vrs.index)
@@ -266,9 +291,8 @@ def pl_global_decompose(
     out["SEFFCH"] = seffch
     out["TECHCH"] = techch
     out["MQ"] = peffch * seffch * techch
-    out["MEFFCH"] = peffch * seffch
-    out["MTECHCH"] = techch
-    out["mqpi"] = g11 / g11_prev
+    out["EC"] = peffch * seffch
+    out["BPC"] = techch
     return out
 
 
@@ -292,8 +316,10 @@ class MalmquistModel:
         kind: str,
         orient: str | None = None,
         verbose: bool = False,
+        weight: dict | list | None = None,
     ) -> None:
-        self.data = data
+        self._years = panel_years(data, id, year)
+        self.data = data.copy(deep=True)
         self.id = id
         self.year = year
         self.tech = normalize_tech(tech)
@@ -302,23 +328,34 @@ class MalmquistModel:
         self.kind = kind
         self.orient = orient
         self.verbose = verbose
+        # NDDF-only: the weight vector of the w'beta objective, stored as given
+        # so that a reported indicator can be traced back to it.  Static NDDF
+        # models expose the resolved vector as ``weight_vector`` as well.
+        self.weight = weight
+        self.weight_vector: dict | None = None
         self._result: pd.DataFrame | None = None
-        self._years = panel_years(data, id, year)
+        self._cache_key = None
 
     @property
     def years(self) -> list:
         return list(self._years)
 
     def __repr__(self) -> str:
+        extra = f", weight={self.weight!r}" if self.weight is not None else ""
         return (
             f"MalmquistModel(kind={self.kind!r}, tech={self.tech!r}, "
-            f"window={self.window}, periods={len(self._years)})"
+            f"window={self.window}, periods={len(self._years)}{extra})"
         )
 
-    def optimize(self, email: str = OPT_LOCAL, solver: str = OPT_DEFAULT) -> pd.DataFrame:
-        """Solve (cached) and return a DataFrame indexed like the input ``data``."""
-        if self._result is not None:
-            return self._result
+    def optimize(self, email: str = OPT_LOCAL, solver: str = OPT_DEFAULT, *, force: bool = False) -> pd.DataFrame:
+        """Return a copy of the result; use ``force=True`` after editing model data."""
+        key = (email, solver, self.tech, self.window)
+        if not force and self._result is not None and self._cache_key == key:
+            return self._result.copy(deep=True)
+
+        self._result = None
+        self._cache_key = None
+        self._years = panel_years(self.data, self.id, self.year)
 
         work = self.data.sort_values([self.id, self.year])
         result = self._build(work, self._years, self.tech, self.window, self.year, email, solver)
@@ -329,4 +366,5 @@ class MalmquistModel:
         for column in result.columns:
             out[column] = result[column].reindex(self.data.index)
         self._result = out
-        return out
+        self._cache_key = key
+        return out.copy(deep=True)

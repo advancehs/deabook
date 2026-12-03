@@ -3,7 +3,8 @@ from pyomo.environ import ConcreteModel, Set, Var, Objective, minimize, maximize
 import numpy as np
 import pandas as pd
 from .constant import (
-    CET_ADDI, RTS_VRS1, RTS_VRS2, RTS_CRS, OPT_DEFAULT, OPT_LOCAL,
+    CET_ADDI, CET_MULT, FUN_PROD, RTS_VRS, RTS_VRS1, RTS_VRS2, RTS_CRS,
+    OPT_DEFAULT, OPT_LOCAL,
     CONTEMPORARY, GLOBAL, SEQUENTIAL, WINDOW,
 )
 from .utils import tools
@@ -300,33 +301,33 @@ class DEAweak(_WeakOrientationMixin, _WeakPerDmuResultMixin, _PerDmuEnvelopmentM
             model.L = Set(initialize=range(self.num_unoutputs))
             # Define variables for this specific model
             # rho is the efficiency score for the current DMU (not indexed by DMU within this model)
-            # Bounds based on standard DEA orientation (matching DEAt)
-            if self.input_oriented:  # Minimize rho, efficiency <= 1
+            # Cross-period radial scores may lie on either side of one.
+            if self.input_oriented:
                 if self.rts == RTS_CRS:
-                    model.rho = Var(bounds=(0, 1), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                 elif self.rts == RTS_VRS1:
-                    model.rho = Var(bounds=(0, 1), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                     model.theta = Var(bounds=(0.0, 1.0),doc='emission reduction factor')
                 elif self.rts == RTS_VRS2:
                     model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                     model.mu = Var(model.R, bounds=(0.0, None),doc='emission reduction factor2')
             elif self.unoutput_oriented:
                 if self.rts == RTS_CRS:
-                    model.rho = Var(bounds=(0, 1), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                 elif self.rts == RTS_VRS1:
-                    model.rho = Var(bounds=(0, 1), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                     model.theta = Var(bounds=(0.0, 1.0),doc='emission reduction factor')
                 elif self.rts == RTS_VRS2:
-                    model.rho = Var(bounds=(0, 1), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                     model.mu = Var(model.R, bounds=(0.0, None),doc='emission reduction factor2')
-            elif self.output_oriented: # Maximize rho, efficiency >= 1
+            elif self.output_oriented:
                 if self.rts == RTS_CRS:
-                    model.rho = Var(bounds=(1, None), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                 elif self.rts == RTS_VRS1:
-                    model.rho = Var(bounds=(1, None), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                     model.theta = Var(bounds=(0.0, 1.0),doc='emission reduction factor')
                 elif self.rts == RTS_VRS2:
-                    model.rho = Var(bounds=(1, None), doc=f'efficiency for DMU {actual_index}')
+                    model.rho = Var(bounds=(0, None), doc=f'efficiency for DMU {actual_index}')
                     model.mu = Var(model.R, bounds=(0.0, None),doc='emission reduction factor2')
             elif self.hyper_orientedyx or self.hyper_orientedyb or self.hyper_orientedxb or self.hyper_orientedyxb: # Hyper orientation, rho can be any value, 但正常<1
                 if self.rts == RTS_CRS: # Hyper orientation with CRS, rho efficiency <= 1
@@ -697,9 +698,6 @@ class DEAweak(_WeakOrientationMixin, _WeakPerDmuResultMixin, _PerDmuEnvelopmentM
             return vrs_rule
 
 
-
-
-
     # --- Optimization and Results Methods ---
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
@@ -753,9 +751,7 @@ class DEAweakRho(DEAweak):
     call site.
 
     For the default ``ushephard`` direction (``gx=0, gy=0, gb=1``) the radial
-    efficiency is ``PEE = rho``.  For the default ``hyper`` direction
-    (``gx=0, gy=1, gb=1``): CRS gives ``MEE = sqrt(rho)``; VRS1/VRS2 give
-    ``MEE_BO = 1 - rho`` and ``MEE_O = 1/(1 + rho)``.
+    efficiency is ``PEE = rho``.
     """
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
@@ -817,33 +813,6 @@ def ushephard(data, sent, rts=RTS_CRS, evalindex=None, refindex=None):
                       evalindex=evalindex, refindex=refindex)
 
 
-def hyper(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
-          evalindex=None, refindex=None):
-    """包含非期望产出的双曲距离函数（hyperbolic distance function with undesirable outputs）。
-
-    默认方向 ``gx=0, gy=1, gb=1``：同时扩张期望产出并压缩非期望产出，对应混合环境效率。
-    与 ``DEA.ddf`` 一致，本接口只返回线性规划的目标值 ``rho``（外加 ``objective_value``），
-    不生成 ``te``/``teuo``/``teo`` 等效率分解列；混合环境效率由调用方据方向在调用处换算：
-    CRS 下 ``MEE = sqrt(rho)``，VRS1/VRS2 下 ``MEE_BO = 1 - rho``、``MEE_O = 1/(1 + rho)``。
-
-    Args:
-        data (pandas.DataFrame): 输入数据。
-        sent (str): ``"投入=期望产出:非期望产出"``，如 ``"K L E=Y:CO2"``。
-        gx, gy, gb (list, optional): 方向向量，不指定时取上述混合环境效率默认值。
-        rts: 规模报酬与弱可处置性设定，默认 ``RTS_CRS``。
-        evalindex, refindex (str, optional): 评价/参考样本筛选条件。
-    """
-    n_in, n_out, n_bad = _weak_var_counts(sent)
-    if gx is None:
-        gx = [0] * n_in
-    if gy is None:
-        gy = [1] * n_out
-    if gb is None:
-        gb = [1] * n_bad
-    return DEAweakRho(data, sent, gy=gy, gx=gx, gb=gb, rts=rts,
-                      evalindex=evalindex, refindex=refindex)
-
-
 def ddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
         evalindex=None, refindex=None):
     """将方向距离函数（DDF）扩展到包含非期望产出。
@@ -873,16 +842,18 @@ def ddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
 
 
 def nddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
-         evalindex=None, refindex=None):
+         evalindex=None, refindex=None, weight=None):
     """非径向方向距离函数（nonradial DDF），各变量独立调整。
 
     默认方向 ``gx=0, gy=1, gb=1``。与 ``DEA.ddf`` 一致，本接口只返回线性规划
     的目标值 ``objective_value``（即各变量 ``beta`` 的加权和），以及每个变量的
     缩放因子 ``beta``，命名规则为 ``beta_<变量名>``（默认方向下为 ``beta_Y``、
     ``beta_CO2``）。本接口**不**生成 ``teY``/``teCO2``/``teuo``/``teo``/``teuo2o``
-    等效率分解列；环境效率 ``EB``、产出效率 ``EO`` 与相对排放强度 ``EBO`` 由调用方
-    据方向在调用处换算（标准等权设定 ``wy = wb = 0.5`` 下：
-    ``EB = 0.5*(1 - beta_CO2)``、``EO = 0.5/(1 + beta_Y)``、``EBO = EB / EO``）。
+    等效率分解列；环境端效率 ``EB``、期望产出端效率 ``EO`` 与相对排放强度效率 ``EBO``
+    由调用方据方向在调用处换算（单期望产出 ``Y``、单非期望产出 ``CO2`` 下：
+    ``EB = 1 - beta_CO2``、``EO = 1 / (1 + beta_Y)``、
+    ``EBO = (1 - beta_CO2) / (1 + beta_Y) = EB * EO``；若需考察按目标函数权重
+    ``wy, wb`` 折算的加权贡献，则分别为 ``wb * EB`` 与 ``wy * EO``）。
 
     Args:
         data (pandas.DataFrame): 输入数据。
@@ -890,6 +861,15 @@ def nddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
         gx, gy, gb (list, optional): 方向向量，不指定时取上述期望产出—非期望产出方向默认值。
         rts: 规模报酬与弱可处置性设定，默认 ``RTS_CRS``。
         evalindex, refindex (str, optional): 评价/参考样本筛选条件。
+        weight (dict or list, optional): 目标函数
+            :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}` 的权重向量。与方向向量 ``g``
+            一样，权重是研究者的外生设定，不由线性规划内生求出。``None``（默认）
+            采用等组权规则：总权重 1 在**被激活的组**（``g != 0``）之间均分，
+            再在组内各变量间均分（``gy=[1], gb=[1]`` 时即 ``wy = wb = 0.5``）。
+            也可按变量名给字典（``{'Y': 0.6, 'CO2': 0.4}``），或按 ``sent`` 中变量
+            的顺序给列表；权重会在被激活的维度上重新归一化为和为 1。权重变化会
+            同时改变目标值与最优投影 :math:`\\boldsymbol{\\beta}^*`，因此必须与
+            ``g``、``rts`` 一并报告。
     """
     n_in, n_out, n_bad = _weak_var_counts(sent)
     if gx is None:
@@ -899,7 +879,7 @@ def nddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
     if gb is None:
         gb = [1] * n_bad
     return NDDFweakRho(data, sent, gy=gy, gx=gx, gb=gb, rts=rts,
-                       evalindex=evalindex, refindex=refindex)
+                       evalindex=evalindex, refindex=refindex, weight=weight)
 
 
 # ---------------------------------------------------------------------------
@@ -907,7 +887,7 @@ def nddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
 #
 # These follow the Chapter-4 ``DEA.mq`` engine (deabook.mqcore) but plug in the
 # weak-disposability distance primitives above.  They deliberately do NOT depend
-# on the legacy ``MQDEAweak`` module.  All three share the same ``tech``
+# on the legacy ``MQDEAweak`` module.  All share the same ``tech``
 # reference-set semantics (Chapter 3 §3.4) and a common ``.optimize()``
 # lifecycle, exactly like ``DEA.mq`` / ``DEA.mqddf``:
 #
@@ -920,10 +900,19 @@ def nddf(data, sent, gx=None, gy=None, gb=None, rts=RTS_CRS,
 #   * depddf  -- DDF-based dynamic environmental-performance index (ML, §7.4.2),
 #                built on the bad-output-oriented DDF (:func:`ddf` with direction
 #                (0, 0, 1)).  Ratio decomposition: MQ / MEFFCH / MTECHCH.
-#   * lddf    -- additive Luenberger indicator, built on the single-period
-#                Luenberger DDF (:func:`_ldf_distance`).  Additive decomposition:
-#                L / LEFFCH / LTECHCH (benchmark 0).  ``orient`` = "oo" / "io" / "both"
-#                (§7.2.1 / §7.2.2 / §7.2.3).
+#   * mlddf   -- DDF-based Malmquist-Luenberger index (ML, §7.2.2), built on the
+#                desirable/undesirable-output DDF (:func:`ddf` with direction
+#                (0, 1, 1), i.e. g=(0,y,-b)).  Ratio decomposition: MQ / MEFFCH /
+#                MTECHCH.
+#   * lddf    -- additive radial Luenberger indicator, built on the single-period
+#                radial Luenberger DDF (:func:`_ldf_distance`).  Additive
+#                decomposition: L / LEFFCH / LTECHCH (benchmark 0).  ``orient`` =
+#                "x" / "y" / "yb" / "xyb" (§7.2.3).
+#   * lnddf   -- non-radial additive Luenberger indicator, built on the
+#                single-period non-radial DDF (:func:`_lndf_distance`, i.e.
+#                ``DEAweak.nddf``).  Same additive decomposition and ``orient``
+#                options as ``lddf``, but each variable adjusts at its own rate
+#                (§7.3.1 / §7.3.2 / §7.3.3).
 # ---------------------------------------------------------------------------
 
 # --- single (eval, ref) distance solvers -> one-column DataFrame["E"] ---------
@@ -936,7 +925,7 @@ def _ushephard_distance(data, sent, rts, evalindex, refindex, email, solver):
 
 
 def _ddf_distance(data, sent, gx, gy, gb, rts, orient, evalindex, refindex, email, solver):
-    """ML distance: D = 1 + rho (oo, §7.2.1) or D = 1 - rho (io, §7.2.2) from ddf."""
+    """ML distance: D = 1 + rho (output direction) or D = 1 - rho (input direction) from ddf."""
     res = ddf(data, sent, gx=gx, gy=gy, gb=gb, rts=rts, evalindex=evalindex, refindex=refindex).optimize(email, solver)
     rho = res["rho"].astype(float)
     out = pd.DataFrame(index=res.index)
@@ -961,27 +950,50 @@ def _ddf_bad_distance(data, sent, rts, evalindex, refindex, email, solver):
     return out
 
 
-def _ldf_distance(data, sent, orient="oo", rts=RTS_CRS,
-                 evalindex=None, refindex=None, email=OPT_LOCAL, solver=OPT_DEFAULT):
-    """Single-period Luenberger DDF solve: returns a one-column DataFrame["E"]
-    whose value is the directional distance :math:`\\overrightarrow{D}` for the
-    chosen orientation (§7.2.1 / §7.2.2 / §7.2.3).  This is the internal building
-    block for the dynamic :func:`lddf` indicator; the public ``lddf`` name is taken
-    by that dynamic indicator, so the primitive lives here under ``_ldf_distance``.
+def _ddf_yb_distance(data, sent, rts, evalindex, refindex, email, solver):
+    """DDF-based distance with the desirable/undesirable-output direction.
+
+    Direction is fixed to ``(gx, gy, gb) = (0, 1, 1)``, i.e. inputs fixed while
+    desirable outputs are expanded and undesirable outputs contracted
+    (``g = (0, y, -b)``).  The returned term ``E = 1 / (1 + rho)`` is the
+    efficiency analogue (Chapter 3 tbl-3-6) entering the Malmquist-Luenberger
+    index of §7.2.2, so the standard ratio assembly (:func:`two_factor`) yields
+    the ML index directly.
     """
-    if orient not in ("io", "oo", "both"):
+    n_in, n_out, n_bad = _weak_var_counts(sent)
+    gx, gy, gb = [0] * n_in, [1] * n_out, [1] * n_bad
+    res = ddf(data, sent, gx=gx, gy=gy, gb=gb, rts=rts, evalindex=evalindex, refindex=refindex).optimize(email, solver)
+    rho = res["rho"].astype(float)
+    out = pd.DataFrame(index=res.index)
+    out["E"] = 1.0 / (1.0 + rho)
+    return out
+
+
+def _ldf_distance(data, sent, orient="xyb", rts=RTS_CRS,
+                 evalindex=None, refindex=None, email=OPT_LOCAL, solver=OPT_DEFAULT):
+    """Single-period radial Luenberger DDF solve: returns a one-column
+    DataFrame["E"] whose value is the directional distance
+    :math:`\\overrightarrow{D}` for the chosen orientation (see :func:`lddf`,
+    §7.2.3).  This is the internal building block for the dynamic :func:`lddf`
+    indicator; the public ``lddf`` name is taken by that dynamic indicator, so the
+    primitive lives here under ``_ldf_distance``.
+    """
+    if orient not in ("x", "y", "yb", "xyb"):
         raise ValueError(
-            "orient must be 'oo' (output, §7.2.1), 'io' (input, §7.2.2) "
-            "or 'both' (graph/comprehensive, §7.2.3 / §7.4)."
+            "orient must be 'x' (input, g=(1,0,0)), 'y' (desirable output, "
+            "g=(0,1,0)), 'yb' (desirable+undesirable output, g=(0,1,1), §7.2.3) "
+            "or 'xyb' (graph/comprehensive, g=(1,1,1), §7.2.3)."
         )
     n_in, n_out, n_bad = _weak_var_counts(sent)
-    if orient == "io":
+    if orient == "x":
         gx, gy, gb = [1] * n_in, [0] * n_out, [0] * n_bad
-    elif orient == "oo":
+    elif orient == "y":
+        gx, gy, gb = [0] * n_in, [1] * n_out, [0] * n_bad
+    elif orient == "yb":
         gx, gy, gb = [0] * n_in, [1] * n_out, [1] * n_bad
-    else:  # both
+    else:  # xyb
         gx, gy, gb = [1] * n_in, [1] * n_out, [1] * n_bad
-    if orient in ("io", "both") and rts == RTS_VRS1:
+    if orient in ("x", "xyb") and rts == RTS_VRS1:
         raise ValueError(
             "rts=RTS_VRS1 is not supported for the input/both orientation of the "
             "Luenberger DDF: the directional distance function with an input direction "
@@ -994,30 +1006,118 @@ def _ldf_distance(data, sent, orient="oo", rts=RTS_CRS,
     return out
 
 
+def _orient_gvectors(sent, orient="xyb"):
+    """Direction vectors ``(gx, gy, gb)`` of a Luenberger orientation (§7.2.3 / §7.3).
+
+    ``"x"`` -> ``(1, 0, 0)`` (input, §7.3.2); ``"y"`` -> ``(0, 1, 0)``;
+    ``"yb"`` -> ``(0, 1, 1)`` (desirable + undesirable output, §7.3.1);
+    ``"xyb"`` -> ``(1, 1, 1)`` (graph / comprehensive, §7.3.3).
+    """
+    n_in, n_out, n_bad = _weak_var_counts(sent)
+    if orient == "x":
+        return [1] * n_in, [0] * n_out, [0] * n_bad
+    if orient == "y":
+        return [0] * n_in, [1] * n_out, [0] * n_bad
+    if orient == "yb":
+        return [0] * n_in, [1] * n_out, [1] * n_bad
+    return [1] * n_in, [1] * n_out, [1] * n_bad  # "xyb"
+
+
+def _lnddf_weights(sent, orient="xyb", weight=None):
+    """NDDF weight vector of :func:`lnddf`, resolved to ``{variable: weight}``.
+
+    The weights are an *exogenous* parameter of the non-radial objective
+    :math:`\boldsymbol{w}'\boldsymbol{\beta}`, exactly like the direction
+    vector :math:`g`; they are reported here (and stored on the model as
+    ``weight_vector``) so that an estimated indicator can always be traced
+    back to the weights behind it.
+
+    ``weight=None`` returns the equal-group rule of §6.2.3 (total weight 1
+    split evenly over the active groups, then evenly inside each group);
+    otherwise a dict keyed by variable name (``{"Y": 0.6, "CO2": 0.4}``) or a
+    positional sequence in ``sent`` order is normalised to sum to one over the
+    active dimensions (``g != 0``) of ``orient``.
+    """
+    gx, gy, gb = _orient_gvectors(sent, orient)
+    spec = parse_sent(sent)
+    names = list(spec.x) + list(spec.y) + list(spec.b)
+    if weight is None:
+        w = tools._equal_group_weights(gx, gy, gb)
+    else:
+        wx, wy, wb = tools._resolve_nddf_weights(
+            weight, list(spec.x), list(spec.y), list(spec.b), gx, gy, gb
+        )
+        w = list(wx) + list(wy) + list(wb)
+    return {name: float(value) for name, value in zip(names, w)}
+
+
+def _lndf_distance(data, sent, orient="xyb", rts=RTS_CRS,
+                   evalindex=None, refindex=None, email=OPT_LOCAL, solver=OPT_DEFAULT,
+                   weight=None):
+    """Single-period non-radial Luenberger DDF solve: returns a one-column
+    DataFrame["E"] whose value is the non-radial directional distance
+    :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}` (the NDDF objective) for the chosen
+    orientation (see :func:`lnddf`).  ``orient`` selects the direction via its
+    g-vector:
+
+    * ``"yb"`` -- desirable/undesirable-output direction, ``(0, 1, 1)`` (§7.3.1);
+    * ``"x"`` -- input direction, ``(1, 0, 0)`` (§7.3.2);
+    * ``"xyb"`` (default) -- comprehensive, ``(1, 1, 1)`` (§7.3.3);
+    * ``"y"`` -- desirable-output direction, ``(0, 1, 0)``.
+
+    This is the building block for the dynamic :func:`lnddf` indicator, the
+    non-radial counterpart of :func:`_ldf_distance`.
+
+    ``weight`` (dict or list) overrides the equal-group weights of the
+    :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}` objective (see :func:`nddf`).
+    """
+    if orient not in ("x", "y", "yb", "xyb"):
+        raise ValueError(
+            "orient must be 'x' (input, g=(1,0,0), §7.3.2), 'y' (desirable output, "
+            "g=(0,1,0)), 'yb' (desirable+undesirable output, g=(0,1,1), §7.3.1) or "
+            "'xyb' (graph/comprehensive, g=(1,1,1), §7.3.3)."
+        )
+    gx, gy, gb = _orient_gvectors(sent, orient)
+    if orient in ("x", "xyb") and rts == RTS_VRS1:
+        raise ValueError(
+            "rts=RTS_VRS1 is not supported for the input/both orientation of the "
+            "non-radial Luenberger DDF: the directional distance function with an "
+            "input direction is not linearizable under VRS1. Use RTS_CRS or RTS_VRS2 instead."
+        )
+    res = NDDFweakRho(data, sent, gy=gy, gx=gx, gb=gb, rts=rts,
+                      evalindex=evalindex, refindex=refindex,
+                      weight=weight).optimize(email, solver)
+    out = pd.DataFrame(index=res.index)
+    out["E"] = res["objective_value"].astype(float)
+    return out
+
+
 # --- decomposition helpers ----------------------------------------------------
-def _ratio_global(glob, cont, id):
+def _ratio_global(glob, cont, id, names=("ML", "MLEC", "MLBPC")):
     """Pastor & Lovell (2005) global-frontier split for a ratio index.
 
-    Returns ``D11`` (global), ``mqpi``, ``MEFFCH`` (contemporary efficiency
-    change) and ``MTECHCH`` (best-practice-gap change), so that
-    ``mqpi = MEFFCH * MTECHCH``.
+    Returns ``D11`` (global) plus ``names`` (default ``ML``, ``MLEC`` for
+    contemporary efficiency change, and ``MLBPC`` for best-practice-gap change),
+    so that ``ML = MLEC * MLBPC``.
     """
+    index_name, ec_name, bpc_name = names
     bpg = pd.DataFrame({id: glob[id], "BPG": glob["D11"] / cont["D11"]}, index=glob.index)
-    bpg.attrs = cont.attrs.copy()
+    bpg.attrs.update(glob.attrs)
     out = pd.DataFrame(index=glob.index)
     out["D11"] = glob["D11"]
-    out["mqpi"] = glob["D11"] / _shift(glob, id, "D11")
-    out["MEFFCH"] = cont["D11"] / _shift(cont, id, "D11")
-    out["MTECHCH"] = bpg["BPG"] / _shift(bpg, id, "BPG")
+    out[index_name] = glob["D11"] / _shift(glob, id, "D11")
+    out[ec_name] = cont["D11"] / _shift(cont, id, "D11")
+    out[bpc_name] = bpg["BPG"] / _shift(bpg, id, "BPG")
     return out
 
 
 def _luenberger_decompose(frame, id):
-    """Additive Luenberger decomposition (§7.2): L = LEFFCH + LTECHCH, benchmark 0.
+    """Additive Luenberger decomposition (§7.2.3 / §7.3): LPI = LEFFCH + LTECHCH, benchmark 0.
 
     Uses the same D11 / D12 / D21 layout produced by ``build_distance_frame``;
     under GLOBAL (where D12 == D21 == D11) it collapses to LTECHCH = 0 and
-    L = LEFFCH, the additive analogue of MTECHCH = 1.
+    LPI = LEFFCH, the additive analogue of MTECHCH = 1.  Naming the index
+    ``LPI`` also avoids colliding with a labour input column ``L``.
     """
     d11 = frame["D11"]
     d12 = frame["D12"]
@@ -1025,24 +1125,37 @@ def _luenberger_decompose(frame, id):
     d11_prev = _shift(frame, id, "D11")
     d21_prev = _shift(frame, id, "D21")
     out = pd.DataFrame(index=frame.index)
+    out["LPI"] = 0.5 * (d11_prev + d21_prev - d11 - d12)
     out["LEFFCH"] = d11_prev - d11
     out["LTECHCH"] = 0.5 * (d11 - d12) + 0.5 * (d21_prev - d11_prev)
-    out["L"] = 0.5 * (d11_prev + d21_prev - d11 - d12)
     return out
+
+
+# DEPI = directional/environmental productivity index (§7.4).  Mirrors
+# ``EPI_NAMES`` in ``DEA.py`` but for the undesirable-output-oriented indicators
+# ``dep``/``depddf``; deliberately drops the Malmquist ``MQ``/``MEFFCH``/
+# ``MTECHCH`` names of Chapter 4 so the output is not confused with the
+# Malmquist / Malmquist-Luenberger index.
+DEPI_NAMES = ("DEPI", "DEPI_EFF", "DEPI_TECH")
+ML_NAMES = ("ML", "MLEFFCH", "MLTECHCH")
 
 
 # --- dynamic indicator factories (return a mqcore.MalmquistModel) ------------
 def dep(data, id, year, sent="inputvar=outputvar:unoutputvar",
         rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False):
-    """Dynamic environmental-performance index (MEPI, §7.4.1).
+    """动态环境生产率指数（DEPI）：非期望产出导向谢泼德口径，构建于 :func:`ushephard`。
 
-    Built on :func:`ushephard` (undesirable-output-oriented Shephard distance);
-    corresponds to the MEPI of eq. (7-45).  Returns a
-    :class:`~deabook.mqcore.MalmquistModel`; call ``.optimize(email, solver)``
-    to solve.  ``tech`` accepts ``CONTEMPORARY`` (default), ``WINDOW``,
-    ``SEQUENTIAL`` and ``GLOBAL`` (Chapter 3 §3.4).  Non-global technologies
-    return ``D11``/``D12``/``D21`` plus ``MQ``/``MEFFCH``/``MTECHCH``; ``GLOBAL``
-    returns ``D11``/``mqpi``/``MEFFCH``/``MTECHCH`` (Pastor & Lovell, 2005).
+    与 :func:`~deabook.DEA.ep`/``epddf`` 结构相同，但聚焦污染排放压缩能力本身
+    （非期望产出方向，投入与期望产出不变），底层距离函数由 :func:`ushephard`
+    （非期望产出导向谢泼德距离）给出。指数因此衡量的是**环境**专项生产率，而非
+    全要素生产率，返回列也因此命名为 ``DEPI``（环境生产率指数）、``DEPI_EFF``
+    （环境效率变化，效率追赶）与 ``DEPI_TECH``（环境进步，前沿移动），不再沿用第
+    4 章的 ``MQ``/``MEFFCH``/``MTECHCH``（``GLOBAL`` 下不再有 ``mqpi``）。
+
+    返回 :class:`~deabook.mqcore.MalmquistModel`，调用 ``.optimize(email,
+    solver)`` 求解；``tech`` 取值同 :func:`mq`（`CONTEMPORARY`、``WINDOW``、
+    ``SEQUENTIAL``、`GLOBAL`）。全局技术下返回 ``D11`` 与
+    ``DEPI``/``DEPI_EFF``/``DEPI_TECH``（Pastor–Lovell 分解）。
     """
     if rts not in (RTS_CRS, RTS_VRS1, RTS_VRS2):
         raise ValueError("rts must be RTS_CRS, RTS_VRS1 or RTS_VRS2.")
@@ -1052,29 +1165,35 @@ def dep(data, id, year, sent="inputvar=outputvar:unoutputvar",
         if t == GLOBAL:
             glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-            return _ratio_global(glob, cont, id)
+            bpg_frame = pd.DataFrame({id: work[id], "BPG": glob["D11"] / cont["D11"]}, index=work.index)
+            bpg_frame.attrs.update(glob.attrs)
+            result = pd.DataFrame(index=work.index)
+            result["D11"] = glob["D11"]
+            result["DEPI"] = glob["D11"] / _shift(glob, id, "D11")
+            result["DEPI_EFF"] = cont["D11"] / _shift(cont, id, "D11")
+            result["DEPI_TECH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
+            return result
         frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-        return pd.concat([frame[["D11", "D12", "D21"]], two_factor(frame, id)], axis=1)
+        return pd.concat([frame[["D11", "D12", "D21"]],
+                          two_factor(frame, id, suffix="", names=DEPI_NAMES)], axis=1)
 
-    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=int(window),
+    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=window,
                           build=build, kind="dep", orient=None, verbose=verbose)
 
 
 def depddf(data, id, year, sent="inputvar=outputvar:unoutputvar",
            rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False):
-    """DDF-based dynamic environmental-performance index (ML, §7.4.2).
+    """动态环境生产率指数（DEPI）：非期望产出导向方向距离口径，基于 :func:`ddf`。
 
-    Built on the bad-output-oriented directional distance function (direction
-    ``(gx, gy, gb) = (0, 0, 1)``, i.e. pollution abatement only), the directional
-    analogue of :func:`ushephard`; corresponds to the ML index of eq. (7-51).
-    Unlike the general radial/output-oriented DDF, this indicator keeps the
-    same non-desirable-output direction as :func:`dep`, so the two are directly
-    comparable.  Returns a :class:`~deabook.mqcore.MalmquistModel`; call
-    ``.optimize(email, solver)`` to solve.  ``tech`` accepts ``CONTEMPORARY``
-    (default), ``WINDOW``, ``SEQUENTIAL`` and ``GLOBAL`` (Chapter 3 §3.4).
-    Non-global technologies return ``D11``/``D12``/``D21`` plus ``MQ``/``MEFFCH``/
-    ``MTECHCH``; ``GLOBAL`` returns ``D11``/``mqpi``/``MEFFCH``/``MTECHCH``
-    (Pastor & Lovell, 2005).
+    与 :func:`dep` 结构相同，方向同样固定为非期望产出压缩（``gb=1``，投入与期望
+    产出不变），底层距离函数由 :func:`ddf` 给出（坏产出导向方向距离函数），并按
+    $EE = 1/(1+\\rho)$ 转换为效率项，从而与 :func:`ushephard` 口径给出可相互验证的
+    第二种实现。返回列同 :func:`dep`：``DEPI``（环境生产率指数）、``DEPI_EFF``
+    （环境效率变化）与 ``DEPI_TECH``（环境进步），不再沿用第 4 章的
+    ``MQ``/``MEFFCH``/``MTECHCH``（``GLOBAL`` 下不再有 ``mqpi``）。返回
+    :class:`~deabook.mqcore.MalmquistModel`，调用 ``.optimize(email, solver)``
+    求解；``tech`` 取值同 :func:`dep`（`CONTEMPORARY`、``WINDOW``、``SEQUENTIAL``、
+    ``GLOBAL``）。
     """
     if rts not in (RTS_CRS, RTS_VRS1, RTS_VRS2):
         raise ValueError("rts must be RTS_CRS, RTS_VRS1 or RTS_VRS2.")
@@ -1084,160 +1203,203 @@ def depddf(data, id, year, sent="inputvar=outputvar:unoutputvar",
         if t == GLOBAL:
             glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
             cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-            return _ratio_global(glob, cont, id)
+            bpg_frame = pd.DataFrame({id: work[id], "BPG": glob["D11"] / cont["D11"]}, index=work.index)
+            bpg_frame.attrs.update(glob.attrs)
+            result = pd.DataFrame(index=work.index)
+            result["D11"] = glob["D11"]
+            result["DEPI"] = glob["D11"] / _shift(glob, id, "D11")
+            result["DEPI_EFF"] = cont["D11"] / _shift(cont, id, "D11")
+            result["DEPI_TECH"] = bpg_frame["BPG"] / _shift(bpg_frame, id, "BPG")
+            return result
         frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-        return pd.concat([frame[["D11", "D12", "D21"]], two_factor(frame, id)], axis=1)
+        return pd.concat([frame[["D11", "D12", "D21"]],
+                          two_factor(frame, id, suffix="", names=DEPI_NAMES)], axis=1)
 
-    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=int(window),
+    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=window,
                           build=build, kind="depddf", orient=None, verbose=verbose)
 
 
-def lddf(data, id, year, sent="inputvar=outputvar:unoutputvar",
-         orient="oo", rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False):
-    """Additive Luenberger indicator based on the directional distance function.
+def mlddf(data, id, year, sent="inputvar=outputvar:unoutputvar",
+          rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False):
+    """DDF-based Malmquist-Luenberger index (ML, §7.2.2).
 
-    Built on the single-period Luenberger DDF (:func:`_ldf_distance`).  ``orient``
-    selects ``"oo"`` (§7.2.1), ``"io"`` (§7.2.2) or ``"both"`` (§7.2.3 / §7.4).
-    Returns a :class:`~deabook.mqcore.MalmquistModel`; ``.optimize(email,
-    solver)`` solves and returns ``D11``/``D12``/``D21`` plus the additive
-    decomposition ``L``/``LEFFCH``/``LTECHCH`` (benchmark 0).  ``tech`` accepts
-    ``CONTEMPORARY`` (default), ``WINDOW``, ``SEQUENTIAL`` and ``GLOBAL``
-    (Chapter 3 §3.4); under ``GLOBAL`` the technical-change component ``LTECHCH``
-    is 0 and ``L`` equals the efficiency-change component.
+    Built on the desirable/undesirable-output directional distance function
+    (direction ``(gx, gy, gb) = (0, 1, 1)``, i.e. ``g = (0, y, -b)``: inputs
+    fixed, desirable outputs expanded and undesirable outputs contracted).  The
+    distance term is ``E = 1 / (1 + rho)``, so the standard ratio assembly
+    (:func:`two_factor`) yields the Malmquist-Luenberger index of §7.2.2
+    directly.  Returns a :class:`~deabook.mqcore.MalmquistModel`; call
+    ``.optimize(email, solver)`` to solve.  ``tech`` accepts ``CONTEMPORARY``
+    (default), ``WINDOW``, ``SEQUENTIAL`` and ``GLOBAL`` (Chapter 3 §3.4).
+    Non-global technologies return ``D11``/``D12``/``D21`` plus ``ML``/``MLEFFCH``/
+    ``MLTECHCH``; ``GLOBAL`` returns ``D11``/``ML``/``MLEC``/``MLBPC``
+    (Pastor & Lovell, 2005).
     """
-    if orient not in ("oo", "io", "both"):
-        raise ValueError("orient must be 'oo' (output, §7.2.1), 'io' (input, §7.2.2) or 'both' (graph, §7.2.3).")
     if rts not in (RTS_CRS, RTS_VRS1, RTS_VRS2):
         raise ValueError("rts must be RTS_CRS, RTS_VRS1 or RTS_VRS2.")
-    if orient in ("io", "both") and rts == RTS_VRS1:
+
+    def build(work, years, t, w, year_col, email, solver):
+        solve = lambda e, r, em, sv: _ddf_yb_distance(work, sent, rts, e, r, em, sv)
+        if t == GLOBAL:
+            glob = build_distance_frame(solve, work, years, GLOBAL, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
+            cont = build_distance_frame(solve, work, years, CONTEMPORARY, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
+            return _ratio_global(glob, cont, id)
+        frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
+        return pd.concat([frame[["D11", "D12", "D21"]], two_factor(frame, id, names=ML_NAMES)], axis=1)
+
+    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=window,
+                          build=build, kind="mlddf", orient=None, verbose=verbose)
+
+
+def lddf(data, id, year, sent="inputvar=outputvar:unoutputvar",
+         orient="xyb", rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False):
+    """Additive radial Luenberger indicator based on the directional distance function.
+
+    Built on the single-period radial Luenberger DDF (:func:`_ldf_distance`).
+    ``orient`` selects the direction via its g-vector: ``"x"`` (input, g=(1,0,0)),
+    ``"y"`` (desirable output, g=(0,1,0)), ``"yb"`` (desirable+undesirable output,
+    g=(0,1,1)) or ``"xyb"`` (graph/comprehensive, g=(1,1,1)); see §7.2.3.
+    Returns a :class:`~deabook.mqcore.MalmquistModel`; ``.optimize(email,
+    solver)`` solves and returns ``D11``/``D12``/``D21`` (``D11`` only under
+    ``GLOBAL``) plus the additive decomposition ``LPI``/``LEFFCH``/``LTECHCH``
+    (benchmark 0).  ``tech`` accepts ``CONTEMPORARY`` (default), ``WINDOW``,
+    ``SEQUENTIAL`` and ``GLOBAL`` (Chapter 3 §3.4); under ``GLOBAL`` the
+    technical-change component ``LTECHCH`` is 0 and ``LPI`` equals ``LEFFCH``.
+    """
+    if orient not in ("x", "y", "yb", "xyb"):
         raise ValueError(
-            "rts=RTS_VRS1 is not supported for the input/both orientation of the "
-            "Luenberger DDF: the directional distance function with an input direction "
-            "is not linearizable under VRS1. Use RTS_CRS or RTS_VRS2 instead."
+            "orient must be 'x' (input, g=(1,0,0)), 'y' (desirable output, "
+            "g=(0,1,0)), 'yb' (desirable+undesirable output, g=(0,1,1)) or 'xyb' "
+            "(graph/comprehensive, g=(1,1,1))."
+        )
+    if rts not in (RTS_CRS, RTS_VRS1, RTS_VRS2):
+        raise ValueError("rts must be RTS_CRS, RTS_VRS1 or RTS_VRS2.")
+    if orient in ("x", "xyb") and rts == RTS_VRS1:
+        raise ValueError(
+            "rts=RTS_VRS1 is not supported for the input-involving orientation "
+            "('x' or 'xyb') of the Luenberger DDF: the directional distance "
+            "function with an input direction is not linearizable under VRS1. "
+            "Use RTS_CRS or RTS_VRS2 instead."
         )
 
     def build(work, years, t, w, year_col, email, solver):
         solve = lambda e, r, em, sv: _ldf_distance(work, sent, orient, rts, e, r, em, sv)
-        if t == GLOBAL:
-            # Pastor & Lovell (2005) global Malmquist is a *ratio* decomposition
-            # (MEFFCH x MTECHCH). The additive Luenberger needs no analogous
-            # contemporary-vs-global split: under GLOBAL build_distance_frame sets
-            # D12 = D21 = D11, so _luenberger_decompose collapses to LTECHCH = 0
-            # and L = LEFFCH (the additive analogue of MTECHCH = 1). We therefore
-            # apply the same additive decomposition used for the other technologies
-            # rather than branching the formula, keeping L = LEFFCH + LTECHCH valid.
-            frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-            return pd.concat([frame[["D11", "D12", "D21"]], _luenberger_decompose(frame, id)], axis=1)
         frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
-        return pd.concat([frame[["D11", "D12", "D21"]], _luenberger_decompose(frame, id)], axis=1)
+        dcols = frame[["D11"]] if t == GLOBAL else frame[["D11", "D12", "D21"]]
+        return pd.concat([dcols, _luenberger_decompose(frame, id)], axis=1)
 
-    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=int(window),
+    return MalmquistModel(data, id, year, tech=normalize_tech(tech), window=window,
                           build=build, kind="lddf", orient=orient, verbose=verbose)
 
 
-# --- static slacks-based measure (SBM) factory ---------------------------------
-def _sbm_sent_has_bad(sent):
-    """Return ``True`` if ``sent`` declares an undesirable-output component.
+def lnddf(data, id, year, sent="inputvar=outputvar:unoutputvar",
+          orient="xyb", rts=RTS_CRS, tech=CONTEMPORARY, window=3, verbose=False,
+          weight=None):
+    """Non-radial additive Luenberger indicator based on the NDDF (§7.3).
 
-    The package ``sent`` convention is ``"inputs = outputs"`` or
-    ``"inputs = outputs : undesirable_outputs"``; an undesirable part exists iff
-    the sub-string after the first ``=`` contains a ``:``.
-    """
-    return len(parse_sent(sent).b) > 0
-
-
-def sbmu(data, sent="inputvar=outputvar:unoutputvar", gx=None, gy=None, gb=None,
-         rts=RTS_VRS1, evalindex=None, refindex=None):
-    """Static slacks-based measure (SBM) *with* undesirable outputs (§8.4).
-
-    Extends :func:`sbm` by letting the ``:``-separated undesirable outputs enter
-    the SBM objective as an additional slack-excess dimension (Tone, 2003/2010).
-    Returns the (unsolved) :class:`~deabook.DEA._SBM` model object; call
-    ``.optimize(email, solver)`` to solve and obtain ``rho`` plus the
-    ``slack_x_*`` / ``slack_y_*`` / ``slack_b_*`` columns.  ``sent`` MUST
-    declare an undesirable-output component.
-
-    Args:
-        data (pandas.DataFrame): Input-output data.
-        sent (str): ``"inputs = outputs : undesirable"`` expression, e.g.
-            ``"K L E=Y:CO2"``.
-        gx (list, optional): Input slack direction.
-        gy (list, optional): Desirable-output slack direction.
-        gb (list, optional): Undesirable-output slack direction.
-        rts (str): ``RTS_CRS`` or ``RTS_VRS1``.
-        evalindex (str, optional): Evaluated-sample filter.
-        refindex (str, optional): Reference-sample filter.
-
-    Returns:
-        deabook.DEA._SBM: An unsolved SBM model; call ``.optimize()`` on it.
-
-    Example:
-        >>> m = sbmu(data, sent="K L E=Y:CO2", gy=[1], gx=[1, 1, 1], gb=[1],
-        ...          rts=RTS_VRS1)
-        >>> res = m.optimize(OPT_LOCAL, "highs")
-    """
-    if not _sbm_sent_has_bad(sent):
-        raise ValueError(
-            "DEAweak.sbmu is for SBM *with* undesirable outputs, but the sent "
-            f"{sent!r} has no undesirable-output component. Separate it with ':' "
-            "(e.g. \"K L E=Y:CO2\"), or use DEAweak.sbm for the standard SBM (§8.3)."
-        )
-    kwargs = {}
-    if gx is not None:
-        kwargs["gx"] = gx
-    if gy is not None:
-        kwargs["gy"] = gy
-    if gb is not None:
-        kwargs["gb"] = gb
-    return _SBM(data, sent, rts=rts, evalindex=evalindex, refindex=refindex, **kwargs)
-
-
-def sddf(data, sent="inputvar=outputvar:unoutputvar", gx=None, gy=None, gb=None,
-         rts=RTS_VRS1, evalindex=None, refindex=None):
-    """Slack-based directional distance function with undesirable outputs
-    (Pham & Zelenyuk, 2018).
-
-    Extends :func:`DEA.sddf` by letting the ``:``-separated undesirable outputs
-    enter the SD objective as an additional slack-excess dimension under joint
-    weak disposability of good and bad outputs (§8.5.2).  Returns the (unsolved)
-    :class:`~deabook.DEA._SDDF` model object; call ``.optimize(email, solver)``
-    to obtain ``objective_value`` (the SD inefficiency) plus the
-    ``slack_x_*`` / ``slack_y_*`` / ``slack_b_*`` columns.  ``sent`` MUST
-    declare an undesirable-output component.
+    Built on the single-period non-radial directional distance function
+    (:func:`_lndf_distance`, i.e. ``DEAweak.nddf``), which lets each input,
+    desirable output and undesirable output adjust at its own scale
+    :math:`\\beta`.  ``orient`` selects the direction via its g-vector:
+    ``"yb"`` (desirable+undesirable output, g=(0,1,1), §7.3.1), ``"x"`` (input,
+    g=(1,0,0), §7.3.2), ``"xyb"`` (graph/comprehensive, g=(1,1,1), §7.3.3) or
+    ``"y"`` (desirable output, g=(0,1,0)), the non-radial counterparts of
+    :func:`lddf`.
+    Returns a :class:`~deabook.mqcore.MalmquistModel`; ``.optimize(email,
+    solver)`` solves and returns ``D11``/``D12``/``D21`` (``D11`` only under
+    ``GLOBAL``) plus the additive decomposition ``LPI``/``LEFFCH``/``LTECHCH``
+    (benchmark 0), where the distance term is the NDDF objective
+    :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}`.  ``tech`` accepts
+    ``CONTEMPORARY`` (default), ``WINDOW``, ``SEQUENTIAL`` and ``GLOBAL``
+    (Chapter 3 §3.4); under ``GLOBAL`` the technical-change component ``LTECHCH``
+    is 0 and ``LPI`` equals ``LEFFCH``.
 
     Args:
-        data (pandas.DataFrame): Input-output data.
-        sent (str): ``"inputs = outputs : undesirable"`` expression, e.g.
+        data (pandas.DataFrame): Panel data.
+        id (str): DMU identifier column.
+        year (str): Period column.
+        sent (str): ``"inputs = outputs : undesirable_outputs"``, e.g.
             ``"K L E=Y:CO2"``.
-        gx (list, optional): Input slack direction.
-        gy (list, optional): Desirable-output slack direction.
-        gb (list, optional): Undesirable-output slack direction.
-        rts (str): ``RTS_CRS`` or ``RTS_VRS1``.
-        evalindex (str, optional): Evaluated-sample filter.
-        refindex (str, optional): Reference-sample filter.
+        orient (str): ``"x"``, ``"y"``, ``"yb"`` or ``"xyb"`` (default).
+        rts (str): ``RTS_CRS``, ``RTS_VRS1`` or ``RTS_VRS2``.
+        tech (str): ``CONTEMPORARY``, ``WINDOW``, ``SEQUENTIAL`` or ``GLOBAL``.
+        window (int): Full window width for ``tech=WINDOW``.
+        verbose (bool): Print one line per solved period.
+        weight (dict or list, optional): Weights of the non-radial objective
+            :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}`.  An *exogenous* parameter --
+            exactly like the direction vector :math:`g` -- that sets how the
+            variable-specific adjustments :math:`\\boldsymbol{\\beta}` are traded
+            off against each other.  ``None`` (default) applies the equal-group
+            rule of §6.2.3: the total weight 1 is split evenly over the active
+            groups (those with ``g != 0``) and then evenly over the variables
+            inside each group, so ``orient="yb"`` gives ``{"Y": 0.5,
+            "CO2": 0.5}``.  A dict keyed by variable name
+            (``{"Y": 0.6, "CO2": 0.4}``) or a positional sequence in ``sent``
+            order is normalised to sum to one over the active dimensions.  The
+            weights apply to **every** period, so the indicator stays
+            comparable across time; changing them changes the optimal
+            projection :math:`\\boldsymbol{\\beta}^*` itself and hence ``LPI`` and
+            its decomposition, which is why they must be reported together
+            with the result.
 
     Returns:
-        deabook.DEA._SDDF: An unsolved SDDF model; call ``.optimize()`` on it.
+        ~deabook.mqcore.MalmquistModel: Unsolved model.  Besides
+        ``.optimize()`` it exposes ``weight`` (as given) and ``weight_vector``
+        (resolved to ``{variable: weight}``) for reporting.
 
     Example:
-        >>> m = sddf(data, sent="K L E=Y:CO2", rts=RTS_VRS1)
+        >>> m = lnddf(data, id="Province", year="year", sent="K L E=Y:CO2",
+        ...           orient="yb", rts=RTS_CRS, tech=SEQUENTIAL,
+        ...           weight={"Y": 0.6, "CO2": 0.4})
+        >>> m.weight_vector
+        {'K': 0.0, 'L': 0.0, 'E': 0.0, 'Y': 0.6, 'CO2': 0.4}
         >>> res = m.optimize(OPT_LOCAL, "highs")
     """
-    if not _sbm_sent_has_bad(sent):
+    if orient not in ("x", "y", "yb", "xyb"):
         raise ValueError(
-            "DEAweak.sddf is the Pham-Zelenyuk (2018) SD model *with* "
-            f"undesirable outputs, but the sent {sent!r} has no undesirable-"
-            "output component. Separate it with ':' (e.g. \"K L E=Y:CO2\"), or "
-            "use DEA.sddf for the standard model (§8.5.1)."
+            "orient must be 'x' (input, g=(1,0,0), §7.3.2), 'y' (desirable output, "
+            "g=(0,1,0)), 'yb' (desirable+undesirable output, g=(0,1,1), §7.3.1) or "
+            "'xyb' (graph/comprehensive, g=(1,1,1), §7.3.3)."
         )
-    kwargs = {}
-    if gx is not None:
-        kwargs["gx"] = gx
-    if gy is not None:
-        kwargs["gy"] = gy
-    if gb is not None:
-        kwargs["gb"] = gb
-    return _SDDF(data, sent, rts=rts, evalindex=evalindex, refindex=refindex, **kwargs)
+    if rts not in (RTS_CRS, RTS_VRS1, RTS_VRS2):
+        raise ValueError("rts must be RTS_CRS, RTS_VRS1 or RTS_VRS2.")
+    if orient in ("x", "xyb") and rts == RTS_VRS1:
+        raise ValueError(
+            "rts=RTS_VRS1 is not supported for the input-involving orientation "
+            "('x' or 'xyb') of the non-radial Luenberger DDF: the directional "
+            "distance function with an input direction is not linearizable under "
+            "VRS1. Use RTS_CRS or RTS_VRS2 instead."
+        )
+
+    # Resolve the NDDF weight vector up front: an inconsistent weight then
+    # fails immediately (with the orientation in the message) instead of
+    # surfacing only when the first period is solved.
+    try:
+        weight_vector = _lnddf_weights(sent, orient, weight)
+    except ValueError as exc:
+        raise ValueError(f"lnddf(orient={orient!r}, weight={weight!r}): {exc}") from exc
+
+
+    def build(work, years, t, w, year_col, email, solver):
+        solve = lambda e, r, em, sv: _lndf_distance(work, sent, orient, rts, e, r, em, sv,
+                                                   weight=weight)
+        frame = build_distance_frame(solve, work, years, t, w, year_col, id_col=id, email=email, solver=solver, bundle="E")
+        dcols = frame[["D11"]] if t == GLOBAL else frame[["D11", "D12", "D21"]]
+        return pd.concat([dcols, _luenberger_decompose(frame, id)], axis=1)
+
+    model = MalmquistModel(data, id, year, tech=normalize_tech(tech), window=window,
+                           build=build, kind="lnddf", orient=orient, verbose=verbose,
+                           weight=weight)
+    # weights actually used by every period, exposed for reporting
+    model.weight_vector = weight_vector
+    return model
+
+
+# --- SBM / SD with undesirable outputs ----------------------------------------
+# These are no longer defined in this module.  ``DEA.sbm`` and ``DEA.sddf``
+# (in deabook.DEA) accept an optional ``:``-separated undesirable-output part in
+# ``sent`` and route to the same engine automatically -- Tone (2003) / Pham &
+# Zelenyuk (2018), §8.4 / §8.5.2.  See ``deabook.DEA.sbm`` / ``deabook.DEA.sddf``.
 
 
 # ===========================================================================
@@ -1324,12 +1486,12 @@ class DDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
             # rho is the efficiency score for the current DMU (not indexed by DMU within this model)
             # Bounds based on standard DEA orientation (matching DEAt)
             if self.rts == RTS_CRS:
-                model.rho = Var(bounds=(0, None), doc=f'beta for DMU {actual_index}')
+                model.rho = Var(bounds=(None, None), doc=f'beta for DMU {actual_index}')
             elif self.rts == RTS_VRS1:
-                model.rho = Var(bounds=(0, None), doc=f'beta for DMU {actual_index}')
+                model.rho = Var(bounds=(None, None), doc=f'beta for DMU {actual_index}')
                 model.theta = Var(bounds=(0.0, 1.0),doc='emission reduction factor')
             elif self.rts == RTS_VRS2:
-                model.rho = Var(bounds=(0, None), doc=f'beta for DMU {actual_index}')
+                model.rho = Var(bounds=(None, None), doc=f'beta for DMU {actual_index}')
                 model.mu = Var(model.R, bounds=(0.0, None),doc='emission reduction factor2')
            
             else:
@@ -1635,7 +1797,6 @@ class DDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
             return vrs_rule
 
 
-
     # --- Optimization and Results Methods ---
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
@@ -1684,7 +1845,7 @@ class DDFweakRho(DDFweak):
 
 class NDDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
 
-    def __init__(self,data,sent,gy=[1],gx=[0],gb=[1],rts=RTS_VRS1,evalindex=None, refindex=None):
+    def __init__(self,data,sent,gy=[1],gx=[0],gb=[1],rts=RTS_VRS1,evalindex=None, refindex=None, weight=None):
         """ DDF: Envelopment problem, solving for each DMU individually.
         
         Args:
@@ -1696,6 +1857,19 @@ class NDDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
             rts (String): RTS_VRS1 (variable returns to scale) or RTS_CRS (constant returns to scale)
             evalindex (String, optional): estimate index. Defaults to None. e.g.: "Year=[2009,2010]"
             refindex (String, optional): reference index. Defaults to None. e.g.: "Year=[2010]"
+            weight (dict or list, optional): NDDF objective weights
+                :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}`.  Like the direction
+                vector ``g``, the weights are an exogenous modelling choice made by the
+                researcher, not something the LP solves for.  ``None`` (default) applies
+                the equal-group rule: the total weight 1 is split evenly over the active
+                groups (those with ``g != 0``) and then evenly over the variables inside
+                each group, so ``gy=[1], gb=[1]`` gives ``wy = wb = 0.5``.  Pass a dict
+                keyed by variable name (``{"Y": 0.6, "CO2": 0.4}``) or a positional list
+                ordered as ``sent`` declares the variables to override it; the weights
+                are renormalised to sum to one over the active dimensions.  Because the
+                weights change both the objective value and the optimal projection
+                :math:`\\boldsymbol{\\beta}^*`, they must be reported together with
+                ``g`` and ``rts``.
         """
         # TODO(error/warning handling): Check the configuration of the model exist
         # assert_DEAweak should return numpy arrays for x, y,b, xref, yref,bref, and the actual indices for evaluated and reference DMUs
@@ -1703,8 +1877,16 @@ class NDDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
         self.y, self.x,self.b, self.outputvars,self.inputvars,self.unoutputvars, \
             self.yref,self.xref,self.bref, self.gy, self.gx,self.gb, self.wx,self.wy,self.wb, \
             self.evaluated_data_index, self.reference_data_index = tools.assert_NDDFweak_with_indices(
-                data, sent, gy, gx,gb, evalindex, refindex
+                data, sent, gy, gx,gb, evalindex, refindex, weight=weight
             )
+        # The requested weights (None = equal-group rule) and the normalised
+        # weight vector actually used in the objective, exposed for reporting.
+        self.weight = weight
+        self.weight_vector = list(self.wx) + list(self.wy) + list(self.wb)
+        # name-keyed view of the same vector, in `sent` order
+        _spec = parse_sent(sent)
+        _names = list(_spec.x) + list(_spec.y) + list(_spec.b)
+        self.weight_map = dict(zip(_names, self.weight_vector))
 
         self.rts = rts
 
@@ -2109,8 +2291,6 @@ class NDDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
             return vrs_rule
 
 
-
-
     # --- Optimization and Results Methods ---
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
@@ -2388,7 +2568,14 @@ class NDDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
             if self.hyper_orientedyx:
                 results_df['tei2o'] = results_df['tei'] / results_df['teo']
             if self.hyper_orientedyxb:
-                results_df['teiuo2o'] = 0.5*(results_df['tei']+results_df['teuo'] ) / results_df['teo']
+                # Generalises the equal-group formula: ``tei``/``teuo``/``teo`` are
+                # already weighted aggregates, so divide by the corresponding group
+                # weight totals before taking the ratio.
+                _wi = float(sum(self.wx)) + float(sum(self.wb))
+                _wo = float(sum(self.wy))
+                _num = (results_df['tei'] + results_df['teuo']) / _wi if _wi else np.nan
+                _den = results_df['teo'] / _wo if _wo else np.nan
+                results_df['teiuo2o'] = _num / _den
             if self.hyper_orientedxb:
                 results_df['teuo2i'] = results_df['teuo'] / results_df['tei']
 
@@ -2399,10 +2586,6 @@ class NDDFweak(_WeakOrientationMixin, _WeakPerDmuResultMixin):
 
         # Return the combined results DataFrame
         return results_df
-
-
-
-
 
 
     # --- Display and Get Methods ---
@@ -2614,20 +2797,186 @@ class NDDFweakRho(NDDFweak):
     mirroring ``DEAweak.ddf`` / ``DEA.ddf`` (which leave efficiency decomposition
     to the caller).
 
-    In the default direction (``gx=0, gy=1, gb=1``) the returned beta columns are
-    ``beta_Y`` and ``beta_CO2``.  Environmental efficiency ``EB`` and output
-    efficiency ``EO`` are derived at the call site.  Under the equal group-weight
-    specification used by the standard case (``wy = wb = 0.5``):
+    In the default direction (``gx=0, gy=1, gb=1``), with one desirable output
+    ``Y`` and one undesirable output ``CO2``, the returned beta columns are
+    ``beta_Y`` and ``beta_CO2``.  For positive observed outputs, environmental
+    efficiency ``EB``, output efficiency ``EO`` and relative emissions-intensity
+    efficiency ``EBO`` are derived at the call site:
 
-        EB = 0.5 * (1 - beta_CO2),   EO = 0.5 / (1 + beta_Y),   EBO = EB / EO.
+        EB = 1 - beta_CO2
+        EO = 1 / (1 + beta_Y)
+        EBO = (1 - beta_CO2) / (1 + beta_Y) = EB * EO
 
-    These coincide with the legacy ``teuo`` / ``teo`` / ``teuo2o`` columns that
-    this class no longer emits.
+    ``EBO`` is the ratio of target emissions intensity to observed emissions
+    intensity, with targets ``CO2 * (1 - beta_CO2)`` and ``Y * (1 + beta_Y)``.
+
+    ``weight`` (dict or list) overrides the equal-group weights of the objective
+    :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}` (``wy = wb = 0.5`` in this default
+    direction).  The weights affect the objective and can change the optimal
+    ``beta`` values; the efficiency formulas above apply to the resulting values.
+    Weighted efficiency contributions are ``wb * EB`` and ``wy * EO``, using the
+    normalised objective weights ``wb`` and ``wy``.
     """
 
     def __init__(self, data, sent, gy=[1], gx=[0], gb=[1], rts=RTS_VRS1,
-                 evalindex=None, refindex=None):
+                 evalindex=None, refindex=None, weight=None):
         super().__init__(data, sent, gy=gy, gx=gx, gb=gb, rts=rts,
-                         evalindex=evalindex, refindex=refindex)
+                         evalindex=evalindex, refindex=refindex, weight=weight)
         self._minimal = True
         self._beta_prefix = "beta_"
+
+
+# ---------------------------------------------------------------------------
+# Weak-disposability StoNED / CQR-CER estimators (Chapter 10)
+#
+# The original estimator classes live in ``CNLSSDFDDFweak`` (CNLS family) and
+# ``CQERDFDDFweak`` (CQR/CER family).  They are re-exposed here under a short,
+# uniform ``DEAweak`` naming so Chapter 10 can call them like the other
+# ``DEAweak.*`` models.  Naming rule (every token is positional):
+#
+#   sd   = Shephard distance function       (CNLSSDweak / CQRweak / CERweak)
+#   ddf  = directional distance function     (CNLSDDFweak / CQRDDFweak / CERDDFweak)
+#   cnls = CNLS (convex nonparametric least squares)
+#   cqr  = convex quantile regression ; cer = convex expectile regression
+#   m    = multiplicative composite error (CET_MULT) ; a = additive (CET_ADDI)
+#   g    = Genetic-algorithm sparse constraint set (the "G" variant; *not*
+#          "global" and *not* the weak-G disposability of Chapter 9)
+#
+# CNLS family:  sdcnlsm, ddfcnlsa, sdcnlsmg, ddfcnlsag
+# CQR/CER family: sdcqra, sdcera, ddfcqra, ddfcera, sdcqrag, sdcerag, ddfcqrag, ddfcerag
+# ---------------------------------------------------------------------------
+from .CNLSSDFDDFweak import (
+    CNLSSDweak, CNLSDDFweak, CNLSSDweakG, CNLSDDFweakG,
+)
+from .CQERDFDDFweak import (
+    CQRweak, CERweak, CQRDDFweak, CERDDFweak,
+    CQRweakG, CERweakG, CQRDDFweakG, CERDDFweakG,
+    _parse_data_sent,
+)
+
+
+def sdcnlsm(data, sent, z=None, gy=[1], gx=[0], gb=[0], cet=CET_MULT, fun=FUN_PROD, rts=RTS_VRS1):
+    """Weak-disposable radial CNLS with logarithmic residuals.
+
+    Thin wrapper of :class:`~deabook.CNLSSDFDDFweak.CNLSSDweak` (§10.5).  Call
+    ``.optimize(solver="knitro")`` on the returned object. Select coordinates
+    in one group using zeros and ones. The fitted radial multiplier is positive
+    and is not constrained to exceed one; stochastic residuals may have either sign.
+    """
+    return CNLSSDweak(data, sent, z=z, gy=gy, gx=gx, gb=gb, cet=cet, fun=fun, rts=rts)
+
+
+def ddfcnlsa(data, sent, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS1,
+             deltap=None, gammap=None, kappap=None, epsilonp=None):
+    """Weak-disposable CNLS with directional distance function (additive error).
+
+    Thin wrapper of :class:`~deabook.CNLSSDFDDFweak.CNLSDDFweak` (§10.5).  Call
+    ``.optimize(solver)`` on the returned object.
+    """
+    return CNLSDDFweak(data, sent, z=z, gy=gy, gx=gx, gb=gb, fun=fun, rts=rts,
+                       deltap=deltap, gammap=gammap, kappap=kappap, epsilonp=epsilonp)
+
+
+def sdcnlsmg(data, sent, z=None, gy=[1], gx=[0], gb=[0], cet=CET_MULT, fun=FUN_PROD, rts=RTS_VRS1):
+    """Genetic (sparse-constraint) variant of :func:`sdcnlsm`."""
+    return CNLSSDweakG(data, sent, z=z, gy=gy, gx=gx, gb=gb, cet=cet, fun=fun, rts=rts)
+
+
+def ddfcnlsag(data, sent, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS1,
+              deltap=None, gammap=None, kappap=None):
+    """Genetic (sparse-constraint) variant of :func:`ddfcnlsa`."""
+    return CNLSDDFweakG(data, sent, z=z, gy=gy, gx=gx, gb=gb, fun=fun, rts=rts,
+                        deltap=deltap, gammap=gammap, kappap=kappap)
+
+
+def sdcqra(data, sent, tau, z=None, cet=CET_ADDI, fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Weak-disposable convex quantile regression, Shephard distance (additive error).
+
+    Thin wrapper of :class:`~deabook.CQERDFDDFweak.CQRweak` (§10.6).  Call
+    ``.optimize(solver)`` on the returned object.
+    """
+    return CQRweak(data, sent, tau, z=z, cet=cet, fun=fun, rts=rts, evalindex=evalindex, refindex=refindex)
+
+
+def sdcera(data, sent, tau, z=None, cet=CET_ADDI, fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Weak-disposable convex expectile regression, Shephard distance (additive error).
+
+    Thin wrapper of :class:`~deabook.CQERDFDDFweak.CERweak` (§10.6).  Call
+    ``.optimize(solver)`` on the returned object.
+    """
+    return CERweak(data, sent, tau, z=z, cet=cet, fun=fun, rts=rts, evalindex=evalindex, refindex=refindex)
+
+
+def ddfcqra(data, sent, tau, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Weak-disposable convex quantile regression with directional distance function.
+
+    Thin wrapper of :class:`~deabook.CQERDFDDFweak.CQRDDFweak` (§10.6).  Call
+    ``.optimize(solver)`` on the returned object.
+    """
+    return CQRDDFweak(data, sent, tau, z=z, gy=gy, gx=gx, gb=gb, fun=fun, rts=rts, evalindex=evalindex, refindex=refindex)
+
+
+def ddfcera(data, sent, tau, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Weak-disposable convex expectile regression with directional distance function.
+
+    Thin wrapper of :class:`~deabook.CQERDFDDFweak.CERDDFweak` (§10.6).  Call
+    ``.optimize(solver)`` on the returned object.
+    """
+    return CERDDFweak(data, sent, tau, z=z, gy=gy, gx=gx, gb=gb, fun=fun, rts=rts, evalindex=evalindex, refindex=refindex)
+
+
+def _weak_sent_dims(sent):
+    """Return ``(gx, gy, gb)`` unit direction lists sized to ``sent``.
+
+    Used only to satisfy :func:`_parse_data_sent` validation before handing
+    ``(y, x, b)`` to the Genetic G-variant classes, which do not consume the
+    direction vectors themselves.
+    """
+    lhs = sent.split('=')[0].split()
+    rhs = sent.split('=')[1].split(':')
+    outputs = rhs[0].split()
+    bads = rhs[1].split() if len(rhs) > 1 else []
+    return [1] * len(lhs), [1] * len(outputs), [1] * len(bads)
+
+
+def sdcqrag(data, sent, tau, z=None, cet=CET_ADDI, fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Genetic (sparse-constraint) variant of :func:`sdcqra`.
+
+    The underlying ``CQRweakG`` takes ``(y, x, b, ...)`` arrays; this wrapper
+    parses ``data``/``sent`` into those arrays first.
+    """
+    gx, gy, gb = _weak_sent_dims(sent)
+    y, x, b, zp, _, _, _ = _parse_data_sent(data, sent, z=z, gy=gy, gx=gx, gb=gb,
+                                            evalindex=evalindex, refindex=refindex)
+    return CQRweakG(y, x, b, tau, z=zp, cet=cet, fun=fun, rts=rts)
+
+
+def sdcerag(data, sent, tau, z=None, cet=CET_ADDI, fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Genetic (sparse-constraint) variant of :func:`sdcera`."""
+    gx, gy, gb = _weak_sent_dims(sent)
+    y, x, b, zp, _, _, _ = _parse_data_sent(data, sent, z=z, gy=gy, gx=gx, gb=gb,
+                                            evalindex=evalindex, refindex=refindex)
+    return CERweakG(y, x, b, tau, z=zp, cet=cet, fun=fun, rts=rts)
+
+
+def ddfcqrag(data, sent, tau, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Genetic (sparse-constraint) variant of :func:`ddfcqra`."""
+    y, x, b, zp, gyy, gxx, gbb = _parse_data_sent(data, sent, z=z, gy=gy, gx=gx, gb=gb,
+                                                  evalindex=evalindex, refindex=refindex)
+    # CQRDDFweakG expects plain lists/arrays for the directional vectors
+    # (assert_valid_direciontal_data_with_z -> to_1d_list), not the name-indexed
+    # Series returned by _parse_data_sent.
+    gyy = None if type(gyy) == type(None) else list(gyy)
+    gxx = None if type(gxx) == type(None) else list(gxx)
+    gbb = None if type(gbb) == type(None) else list(gbb)
+    return CQRDDFweakG(y, x, b, tau, z=zp, gy=gyy, gx=gxx, gb=gbb, fun=fun, rts=rts)
+
+
+def ddfcerag(data, sent, tau, z=None, gy=[1], gx=[1], gb=[1], fun=FUN_PROD, rts=RTS_VRS, evalindex=None, refindex=None):
+    """Genetic (sparse-constraint) variant of :func:`ddfcera`."""
+    y, x, b, zp, gyy, gxx, gbb = _parse_data_sent(data, sent, z=z, gy=gy, gx=gx, gb=gb,
+                                                  evalindex=evalindex, refindex=refindex)
+    gyy = None if type(gyy) == type(None) else list(gyy)
+    gxx = None if type(gxx) == type(None) else list(gxx)
+    gbb = None if type(gbb) == type(None) else list(gbb)
+    return CERDDFweakG(y, x, b, tau, z=zp, gy=gyy, gx=gxx, gb=gbb, fun=fun, rts=rts)

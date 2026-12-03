@@ -10,8 +10,8 @@ from pyomo.environ import ConcreteModel, Constraint, NonNegativeReals, Objective
 
 from deabook import data_path
 from deabook import core
-from deabook.example.book_cases import run
-from deabook.example.book_cases.loaders import DATA_FILES, read_raw
+from tests.book_cases import run
+from tests.book_cases.loaders import DATA_FILES, read_raw
 
 
 def panel():
@@ -73,7 +73,7 @@ def test_dynamic_caches_repeated_distances(monkeypatch):
 
 def test_installed_import_does_not_write(tmp_path, monkeypatch):
     source = Path(run.__file__)
-    installed = tmp_path/'site-packages/deabook/example/book_cases/run.py'
+    installed = tmp_path/'site-packages/tests/book_cases/run.py'
     installed.parent.mkdir(parents=True)
     shutil.copy2(source, installed)
     monkeypatch.chdir(tmp_path)

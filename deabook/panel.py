@@ -7,7 +7,7 @@ It is deliberately method-agnostic: the efficiency method is *injected* as a
 callable, so the same ``Panel`` drives every static interface in the package --
 Chapter 3's radial / directional / slack models (:mod:`deabook.DEA`), the
 weak-disposability family (:mod:`deabook.DEAweak`: ``ddf``, ``sbmu``,
-``nddf``, ``hyper``, ``ushephard`` ...), and the material-balance models
+``nddf``, ``ushephard`` ...), and the material-balance models
 (:mod:`deabook.DEAmb`: ``MB`` / ``MBx`` / ``MBxy`` / ``MB2``).
 
 Design
@@ -105,10 +105,10 @@ class Panel:
         an optimizable model (``.optimize(...)``).  This is the *injected*
         efficiency method.  Examples from the book:
 
-        * ``DEA.ccr`` / ``DEA.bcc`` / ``DEA.hyperbolic`` / ``DEA.ite`` /
+        * ``DEA.ccr`` / ``DEA.bcc`` / ``DEA.hb`` / ``DEA.ite`` /
           ``DEA.ddf`` / ``DEA.sbm`` / ``DEA.sddf``;
-        * ``DEAweak.ddf`` / ``DEAweak.sbmu`` / ``DEAweak.sddf`` /
-          ``DEAweak.nddf`` / ``DEAweak.hyper`` / ``DEAweak.ushephard``;
+        * ``DEAweak.ddf`` / ``DEA.sbm`` / ``DEA.sddf`` /
+          ``DEAweak.nddf`` / ``DEAweak.ushephard``;
         * ``DEAmb.MB`` / ``DEAmb.MBx`` / ``DEAmb.MBxy`` / ``DEAmb.MB2``.
     tech : str, default ``CONTEMPORARY``
         Reference technology (Chapter 3 §3.4): ``CONTEMPORARY``, ``SEQUENTIAL``,
@@ -145,7 +145,7 @@ class Panel:
         if not callable(method):
             raise TypeError("method must be a callable DEA factory, e.g. deabook.DEA.ccr.")
 
-        self.data = data
+        self.data = data.copy(deep=True)
         self.id = id
         self.year = year
         self.sent = sent
@@ -159,6 +159,7 @@ class Panel:
         # duplicate (id, year) pairs.
         self._years: list = panel_years(data, id, year)
         self._result: pd.DataFrame | None = None
+        self._cache_key = None
 
     # -- introspection -------------------------------------------------------
     @property
@@ -255,19 +256,24 @@ class Panel:
         return out
 
     # -- public API ----------------------------------------------------------
-    def solve(self, email: str = OPT_LOCAL, solver: str | None = None) -> pd.DataFrame:
+    def solve(self, email: str = OPT_LOCAL, solver: str | None = None, *, force: bool = False) -> pd.DataFrame:
         """Solve every period and return a long panel ``DataFrame``.
 
         The returned frame has one row per DMU-period and contains the original
         ``id`` and ``year`` columns plus the efficiency columns produced by the
         injected ``method`` (e.g. ``optimization_status``, ``rho``,
         ``objective_value``, ``te``/``tei``/``teo``, ``obj``/``beta_*`` ...).
-        Cached: a second call returns the stored result without re-solving.
+        Returns a copy of the cached result for the same settings. Use
+        ``force=True`` after editing this object's data or method arguments.
         """
-        if self._result is not None:
-            return self._result
-
         solver = self.solver if solver is None else solver
+        key = (email, solver, self.tech, self.window)
+        if not force and self._result is not None and self._cache_key == key:
+            return self._result.copy(deep=True)
+
+        self._result = None
+        self._cache_key = None
+        self._years = panel_years(self.data, self.id, self.year)
         frames = [self._solve_period(period, email, solver) for period in self._years]
         result = pd.concat(frames, axis=0, ignore_index=False)
 
@@ -275,7 +281,8 @@ class Panel:
         result = result.sort_values([self.id, self.year], kind="stable").reset_index(drop=True)
 
         self._result = result
-        return result
+        self._cache_key = key
+        return result.copy(deep=True)
 
     def pivot(self, value: str | None = None) -> pd.DataFrame:
         """Return a wide table: rows = ``id``, columns = ``year``, cells = efficiency.

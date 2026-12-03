@@ -6,4 +6,4 @@ recursive-exclude * __pycache__
 recursive-exclude * *.py[co]
 
 
-recursive-include deabook/example/book_cases/data *.csv *.xlsx *.md
+recursive-include deabook/data *.csv *.xlsx *.xls *.dta

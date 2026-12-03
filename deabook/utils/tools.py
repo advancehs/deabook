@@ -155,9 +155,10 @@ def optimize_model2(model, actual_index, use_neos, cet, solver=OPT_DEFAULT):
 
 
 def optimize_model(model, email, cet, solver=OPT_DEFAULT):
-    """Solve CNLS with the same optimal-status contract as the DEA core."""
+    """Return the legacy success tuple only after an optimal solve."""
     from ..core import SolverConfig, solve_pyomo_model
-    if solver is OPT_DEFAULT and cet == CET_MULT:
+
+    if cet == CET_MULT and solver is OPT_DEFAULT:
         if email == OPT_LOCAL:
             raise ValueError("Please specify the solver for optimizing multiplicative model locally.")
         solver = "knitro"
@@ -165,15 +166,12 @@ def optimize_model(model, email, cet, solver=OPT_DEFAULT):
     return outcome.raw, 1
 
 
-def __try_remote_solver(model, cet, solver):
-    solver_instance = SolverManagerFactory('neos')
-    try:
-        print("Estimating the {} remotely with {} solver.".format(
-            CET_Model_Categories[cet], solver), flush=True)
-        return solver_instance.solve(model, tee=True, opt=solver), 1
-    except:
-        print("Remote {} solver is not available now.".format(solver))
-        return model, 0
+def assert_unique_index(data):
+    """Reject ambiguous row labels before constructing per-observation models."""
+    if not isinstance(data, pd.DataFrame):
+        raise TypeError("dataframe/data must be a pandas.DataFrame.")
+    if not data.index.is_unique:
+        raise ValueError("DataFrame index must be unique; reset_index(drop=True) before fitting.")
 
 
 
@@ -367,6 +365,7 @@ def assert_DEA_with_indices(data, sent, gy, gx, evalindex, refindex):
     Raises:
         ValueError: If data format or dimensions are inconsistent.
     """
+    assert_unique_index(data)
     # 1. Filter data based on evalindex to get evaluated DMUs
     if evalindex is not None:
         parts = evalindex.split('=')
@@ -754,6 +753,7 @@ def assert_DEAweak_with_indices(data, sent, gy, gx,gb, evalindex, refindex):
     Raises:
         ValueError: If data format or dimensions are inconsistent.
     """
+    assert_unique_index(data)
     # 1. Filter data based on evalindex to get evaluated DMUs
     if evalindex is not None:
         parts = evalindex.split('=')
@@ -1324,6 +1324,7 @@ def assert_DDF_with_indices(data, sent, gy, gx, evalindex, refindex):
     Raises:
         ValueError: If data format or dimensions are inconsistent.
     """
+    assert_unique_index(data)
     # 1. Filter data based on evalindex to get evaluated DMUs
     if evalindex is not None:
         parts = evalindex.split('=')
@@ -1700,7 +1701,107 @@ def assert_NDDFweak1(y, x, b, gy, gx, gb, yref, xref, bref):
 
 
 
-def assert_NDDFweak_with_indices(data, sent, gy, gx,gb, evalindex, refindex):
+def _equal_group_weights(gx_list, gy_list, gb_list):
+    """Default NDDF weights: the equal-group rule of §6.2.3 / §7.3.
+
+    The total weight 1 is split evenly over the *active* groups (those with
+    ``g != 0``) and then evenly over the variables inside each active group;
+    variables with ``g = 0`` get weight 0.  Under the standard direction
+    ``(gx, gy, gb) = (0, 1, 1)`` this yields ``w_Y = w_CO2 = 0.5``, and under
+    the comprehensive direction ``(1, 1, 1)`` each of the three groups gets
+    ``1/3``.
+
+    Args:
+        gx_list, gy_list, gb_list (list): direction vectors.
+
+    Returns:
+        list: one weight per variable, ordered as ``sent`` declares them
+        (inputs, then desirable outputs, then undesirable outputs); the
+        weights sum to one whenever at least one dimension is active.
+    """
+    groups = [list(gx_list), list(gy_list), list(gb_list)]
+    active = [[k for k, g in enumerate(g) if float(g) != 0.0] for g in groups]
+    n_active = sum(1 for a in active if a)
+    out = []
+    if n_active == 0:
+        for g in groups:
+            out.extend([0.0] * len(g))
+        return out
+    share = 1.0 / n_active
+    for g, pos in zip(groups, active):
+        per = share / len(pos) if pos else 0.0
+        out.extend([per if k in pos else 0.0 for k in range(len(g))])
+    return out
+
+
+
+def _resolve_nddf_weights(weight, inputvars, outputvars, unoutputvars,
+                          gx_list, gy_list, gb_list):
+    """Normalise a user-supplied NDDF weight vector into ``(wx, wy, wb)``.
+
+    The NDDF objective is :math:`\\boldsymbol{w}'\\boldsymbol{\\beta}`.  The
+    weight vector is a *parameter* set by the researcher, exactly like the
+    direction vector :math:`g`; it is normalised here so that it sums to one
+    over the **active** dimensions (those with :math:`g \\neq 0`), which keeps
+    the translation property of the directional distance function and lets the
+    objective be read as an average proportional improvement.
+
+    Args:
+        weight (dict or sequence): either ``{"Y": 0.6, "CO2": 0.4}`` keyed by
+            variable name, or a positional sequence ordered as the ``sent``
+            string declares them (inputs, then desirable outputs, then
+            undesirable outputs).
+        inputvars, outputvars, unoutputvars (list of str): variable names.
+        gx_list, gy_list, gb_list (list): direction vectors.
+
+    Returns:
+        tuple: ``(wx, wy, wb)`` -- normalised weight lists, one per variable,
+        with zero weight on every inactive dimension.
+    """
+    names = list(inputvars) + list(outputvars) + list(unoutputvars)
+    gvals = list(gx_list) + list(gy_list) + list(gb_list)
+    active = [i for i, g in enumerate(gvals) if float(g) != 0.0]
+
+    if isinstance(weight, dict):
+        unknown = [k for k in weight if k not in names]
+        if unknown:
+            raise ValueError(
+                f"Unknown variable(s) in nddf weight: {unknown}. "
+                f"Valid names are {names}."
+            )
+        raw = [float(weight.get(n, 0.0)) for n in names]
+    else:
+        raw = [float(v) for v in weight]
+        if len(raw) != len(names):
+            raise ValueError(
+                f"Length of nddf weight ({len(raw)}) must match the number of "
+                f"variables ({len(names)}): {names}."
+            )
+
+    if any(v < 0 for v in raw):
+        raise ValueError("nddf weights must be non-negative.")
+    inactive_given = [names[i] for i in range(len(names))
+                      if i not in active and raw[i] != 0.0]
+    if inactive_given:
+        raise ValueError(
+            f"nddf weight given to variable(s) {inactive_given} whose direction "
+            "g is 0: no beta is defined there, so the weight has no effect. "
+            "Drop them from the direction or set their weight to 0."
+        )
+
+    total = sum(raw[i] for i in active)
+    if total <= 0:
+        raise ValueError(
+            "The sum of nddf weights over the active (g != 0) variables must be "
+            "strictly positive."
+        )
+    raw = [v / total for v in raw]
+
+    n_in, n_out = len(inputvars), len(outputvars)
+    return raw[:n_in], raw[n_in:n_in + n_out], raw[n_in + n_out:]
+
+
+def assert_NDDFweak_with_indices(data, sent, gy, gx,gb, evalindex, refindex, weight=None):
     """
     Validates DEA input data and returns processed numpy arrays and original indices.
 
@@ -1712,6 +1813,14 @@ def assert_NDDFweak_with_indices(data, sent, gy, gx,gb, evalindex, refindex):
         gb (list): Input distance vector.
         evalindex (str, optional): Filter for evaluated DMUs. e.g., "Year=[2010]". Defaults to None (all DMUs).
         refindex (str, optional): Filter for reference DMUs. e.g., "Year=[2010]". Defaults to None (all DMUs).
+        weight (dict or list, optional): NDDF objective weights. ``None``
+            (default) uses the equal-group rule: the total weight 1 is split
+            evenly across the *active* groups (those with ``g != 0``) and then
+            evenly across the variables inside each group.  Otherwise pass a
+            dict keyed by variable name (``{"Y": 0.6, "CO2": 0.4}``) or a
+            positional sequence ordered as ``sent`` declares the variables; the
+            weights are renormalised to sum to one over the active dimensions
+            (see :func:`_resolve_nddf_weights`).
 
     Returns:
         tuple: (y, x, yref, xref, gy, gx, evaluated_data_index, reference_data_index)
@@ -1720,10 +1829,12 @@ def assert_NDDFweak_with_indices(data, sent, gy, gx,gb, evalindex, refindex):
                gy, gx: Processed gy and gx lists.
                evaluated_data_index: List of original index labels for evaluated DMUs.
                reference_data_index: List of original index labels for reference DMUs.
+               wx, wy, wb: weight vectors used in the NDDF objective.
 
     Raises:
         ValueError: If data format or dimensions are inconsistent.
     """
+    assert_unique_index(data)
     # 1. Filter data based on evalindex to get evaluated DMUs
     if evalindex is not None:
         parts = evalindex.split('=')
@@ -1881,56 +1992,27 @@ def assert_NDDFweak_with_indices(data, sent, gy, gx,gb, evalindex, refindex):
          raise ValueError(f"Length of gb ({len(gb_list)}) must match the number of outputs ({b.shape[1]}) when unoutput orientation is used.")
 
 
-    # 6. Calculate the weight vector 'w'
-    # Count oriented dimensions in each group
-    oriented_inputs = sum(1 for gxi in gx_list if gxi == 1)
-    oriented_good_outputs = sum(1 for gyi in gy_list if gyi == 1)
-    oriented_bad_outputs = sum(1 for gbi in gb_list if gbi == 1)
-
-    # Determine which groups are oriented
-    is_input_group_oriented = oriented_inputs > 0
-    is_good_output_group_oriented = oriented_good_outputs > 0
-    is_bad_output_group_oriented = oriented_bad_outputs > 0
-
-    # Count oriented groups
-    num_oriented_groups = int(is_input_group_oriented) + int(is_good_output_group_oriented) + int(is_bad_output_group_oriented)
-    
-    # Validate dimensions of direction vectors against variable counts
+    # 6. Weight vector 'w' of the NDDF objective w'beta
     num_inputs = len(inputvars)
     num_good_outputs = len(outputvars)
     num_bad_outputs = len(unoutputvars)
 
-    # Initialize weight vector w
-    total_vars = num_inputs + num_good_outputs + num_bad_outputs
-    w = [0.0] * total_vars
+    if weight is None:
+        # Default (equal-group) rule: the total weight 1 is split evenly over
+        # the active groups (those with g != 0) and then evenly over the
+        # variables inside each group.
+        w = _equal_group_weights(gx_list, gy_list, gb_list)
+        wx = w[:num_inputs]
+        wy = w[num_inputs : num_inputs + num_good_outputs]
+        wb = w[num_inputs + num_good_outputs :]
+    else:
+        # User-supplied weights: an exogenous parameter of the NDDF objective,
+        # exactly like the direction vector g.  Normalised to sum to one over
+        # the active dimensions.
+        wx, wy, wb = _resolve_nddf_weights(
+            weight, inputvars, outputvars, unoutputvars, gx_list, gy_list, gb_list
+        )
 
-    if num_oriented_groups > 0:
-        # Calculate total weight assigned to each oriented group
-        group_weight = 1.0 / num_oriented_groups
-
-        # Distribute weight within each oriented group
-        if is_input_group_oriented:
-            weight_per_oriented_input = group_weight / oriented_inputs # oriented_inputs > 0 here
-            for i in range(num_inputs):
-                if gx_list[i] == 1:
-                    w[i] = weight_per_oriented_input
-
-        if is_good_output_group_oriented:
-            weight_per_oriented_good_output = group_weight / oriented_good_outputs # oriented_good_outputs > 0 here
-            for j in range(num_good_outputs):
-                 if gy_list[j] == 1:
-                    w[num_inputs + j] = weight_per_oriented_good_output
-
-        if is_bad_output_group_oriented:
-            weight_per_oriented_bad_output = group_weight / oriented_bad_outputs # oriented_bad_outputs > 0 here
-            for k in range(num_bad_outputs):
-                 if gb_list[k] == 1:
-                    w[num_inputs + num_good_outputs + k] = weight_per_oriented_bad_output
-
-    # Now, slice w into wx, wy, wb based on the number of variables in each group
-    wx = w[:num_inputs]
-    wy = w[num_inputs : num_inputs + num_good_outputs]
-    wb = w[num_inputs + num_good_outputs :] # Slices to the end of w
 
     # 7. Return processed numpy arrays and the original index lists
     # We return the numpy arrays (y, x, yref, xref) as they are suitable for numerical

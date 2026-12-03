@@ -127,14 +127,14 @@ class CNLSSD(CNLSResultMixin):
         if self.cet == CET_MULT:
             if self.rts == RTS_VRS1:
                 def log_rule(model, i):
-                    return model.frontier[i] == model.alpha[i] +\
+                    return model.frontier[i] == -1 + model.alpha[i] +\
                         sum(model.delta[i, j] * self.x[i][j] for j in model.J) -\
                         sum(model.gamma[i, k] * self.y[i][k] for k in model.K)
                 return log_rule
 
             elif self.rts == RTS_CRS:
                 def log_rule(model, i):
-                    return model.frontier[i] == \
+                    return model.frontier[i] == -1 + \
                         sum(model.delta[i, j] * self.x[i][j] for j in model.J) -\
                         sum(model.gamma[i, k] * self.y[i][k] for k in model.K)
                 return log_rule
@@ -285,8 +285,13 @@ class CNLSDDF(CNLSSD):
         """
         # TODO(error/warning handling): Check the configuration of the model exist
         self.y, self.x, self.z, self.gy, self.gx, self.basexy = tools.assert_CNLSDDF(data, sent, z, gy, gx)
+        for direction in (self.gx, self.gy):
+            if not np.isfinite(direction).all() or np.any(np.asarray(direction) < 0):
+                raise ValueError("DDF directions must be finite and nonnegative.")
         self.fun = fun
         self.rts = rts
+        self.cet = CET_ADDI
+        self.distance_type = "directional"
 
         # self.data = data
         # self.sent = sent
@@ -453,20 +458,10 @@ class CNLSDDF(CNLSSD):
         return frontier
 
     def get_residual(self):
-        """Return residual value by array.
-
-        Uses the same DDF sign convention as CNLSDDFweak: if an output
-        direction gy is active, the regression residual is already on the
-        production composite-error scale; otherwise input directions use the
-        opposite sign.
-        """
+        """Return r = anchor - fitted, independently of the active direction."""
         tools.assert_optimized(self.optimization_status)
         residual = list(self._single_model().epsilon[:].value)
-        if sum(self.gy) >= 1:
-            residual = [+1 * v for v in residual]
-        elif sum(self.gx) >= 1:
-            residual = [-1 * v for v in residual]
-        return np.asarray(residual)
+        return -np.asarray(residual)
 
 # -----------------------------------------------------------------------------
 # Constraint-generation counterpart
@@ -493,4 +488,3 @@ class CNLSDDFG(CNLSDDF):
 
     def optimize(self, email=OPT_LOCAL, solver=OPT_DEFAULT):
         self._optimize_cnls_model(email=email, solver=solver, cet=CET_ADDI)
-

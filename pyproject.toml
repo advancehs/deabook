@@ -28,8 +28,9 @@ classifiers = [
 deabook = "deabook.cli:main"
 
 [project.optional-dependencies]
-book = ["cvxpy>=1.6", "clarabel>=0.9", "highspy>=1.7"]
-test = ["pytest>=8", "highspy>=1.7"]
+book = ["cvxpy>=1.6", "clarabel>=0.9", "highspy==1.10.0"]
+test = ["pytest>=8", "highspy==1.10.0"]
+examples = ["nbformat>=5", "mistune>=3", "ipython>=8", "jupyterlab>=4", "highspy==1.10.0"]
 all = [
     "deabook[extra,book,test]",
 ]
@@ -45,7 +46,7 @@ include = ["deabook*"]
 exclude = ["docs*"]
 
 [tool.setuptools.package-data]
-deabook = ["example/book_cases/data/*.csv", "example/book_cases/data/*.xlsx", "example/book_cases/data/*.md"]
+deabook = ["data/*.csv", "data/*.xlsx", "data/*.xls", "data/*.dta"]
 
 [tool.setuptools.dynamic]
 dependencies = {file = ["requirements.txt"]}

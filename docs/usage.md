@@ -36,19 +36,19 @@ print(res[["te"]])                                # te in (0, 1]
 `DEA.bcc` is the VRS analogue; `DEA.hyperbolic`, `DEA.ite`, `DEA.ddf`,
 `DEA.sbm`, `DEA.sddf` cover other static measures.
 
-## 2. Undesirable outputs (weak disposability)
+## 2. Undesirable outputs (strong disposability)
 
 ```python
-from deabook import DEAweak
+from deabook import DEA
 
-# Slack-based directional distance function with CO2 as a bad output
-# (Pham & Zelenyuk 2018)
-m = DEAweak.sddf(data, sent="K L E=Y:CO2", rts=RTS_VRS1)
+# Slack-based directional distance with CO2 treated as an input-like bad
+m = DEA.sddf(data, sent="K L E=Y:CO2", rts=RTS_VRS1)
 res = m.optimize(OPT_LOCAL, "highs")
 print(res[["objective_value", "slack_x_K", "slack_y_Y", "slack_b_CO2"]])
 ```
 
-`DEAweak.ushephard` / `hyper` / `ddf` / `nddf` / `sbmu` follow the same pattern.
+`DEA.sbm` also accepts bad outputs under strong disposability. For joint weak
+disposability, use `DEAweak.ushephard`, `hyper`, `ddf`, or `nddf`.
 
 ## 3. Panel data
 
@@ -71,6 +71,11 @@ wide_df = p.pivot()                   # rows=DMU, cols=year, cells=efficiency
 The same `Panel` drives every static interface in the package
 (`DEA.*`, `DEAweak.*`, `DEAmb.MB` / `MBx` / `MBxy` / `MB2`).
 
+Panel and Malmquist objects keep a snapshot of the input data and return copies
+of cached results. Changing the solver triggers a new solve. After editing an
+object's own `data` or method arguments, use `p.solve(force=True)` or
+`m.optimize(force=True)` to recompute.
+
 ## Solvers
 
 deabook builds LP/NLP models with [Pyomo](https://pyomo.readthedocs.io) and
@@ -78,3 +83,9 @@ needs a solver installed in your environment. The free
 [HiGHS](https://highs.dev) solver (`pip install highspy`, use `solver="highs"`)
 is recommended and used throughout the test suite. GLPK/CBC and commercial
 solvers (Gurobi, CPLEX, Mosek) are supported wherever Pyomo can find them.
+
+Additive CNLS models need a QP solver such as native `highs` or MOSEK;
+`appsi_highs` only supports the LP path. Scale production quantities to
+comparable magnitudes when a QP solver reports a numerical error. Multiplicative
+CNLS models need a nonlinear solver. A failed solve raises an error and does not
+make earlier fitted results available as a new successful estimate.

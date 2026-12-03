@@ -114,13 +114,15 @@ RED_QLE: Quassi-likelihood estimation.
 
 RED_KDE = "KDE"
 """
-RED_KDE: Kernel deconvolution estimation.
+RED_KDE: Kernel minimum-distance residual decomposition under explicit
+normal/half-normal or normal/truncated-normal assumptions. This extension
+is not Hall-Simar distribution-free kernel boundary estimation.
 """
 
 RED_Categories = {
     RED_MOM: "Method of moments",
     RED_QLE: "Quassi-likelihood estimation",
-    RED_KDE: "Kernel deconvolution estimation"
+    RED_KDE: "Kernel minimum-distance estimation (parametric errors)"
 }
 
 # Optimization

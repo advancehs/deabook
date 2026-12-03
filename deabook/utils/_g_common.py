@@ -1,7 +1,7 @@
 
 import numpy as np
 import pandas as pd
-from pyomo.environ import Constraint, Set
+from pyomo.environ import Constraint, Set, value
 
 
 def cg_pairs(*matrices):
@@ -36,6 +36,49 @@ def replace_constraint(obj, name, pairs, rule, doc=None):
     setattr(model, set_name, Set(dimen=2, initialize=list(pairs)))
     pair_set = getattr(model, set_name)
     setattr(model, name, Constraint(pair_set, rule=rule, doc=doc or name))
+    if not hasattr(obj, '_sparse_rules'):
+        obj._sparse_rules = {}
+    obj._sparse_rules[name] = rule
+
+
+def optimize_sparse_model(obj, email, cet, solver, tolerance=1e-6, max_iterations=100):
+    """Generate omitted pairwise constraints until the full model is feasible."""
+    from . import tools
+
+    model = obj.__model__
+    for iteration in range(1, max_iterations + 1):
+        result = tools.optimize_model(model, email, cet, solver)
+        added = 0
+        max_violation = 0.0
+        for name, rule in obj._sparse_rules.items():
+            block = getattr(model, name)
+            pair_set = getattr(model, '_' + name + '_pairs')
+            for i in model.I:
+                for h in model.I:
+                    if (i, h) in block:
+                        continue
+                    expression = rule(model, i, h)
+                    if expression is Constraint.Skip:
+                        continue
+                    candidate = Constraint(expr=expression)
+                    candidate.construct()
+                    lower, body, upper = candidate.to_bounded_expression(evaluate_bounds=True)
+                    body_value = float(value(body))
+                    if not np.isfinite(body_value):
+                        raise RuntimeError("Non-finite value during constraint generation.")
+                    violation = max(0.0,
+                                    0.0 if lower is None else lower - body_value,
+                                    0.0 if upper is None else body_value - upper)
+                    max_violation = max(max_violation, violation)
+                    if violation > tolerance:
+                        pair_set.add((i, h))
+                        block[i, h] = expression
+                        added += 1
+        obj.constraint_generation_iterations = iteration
+        obj.max_omitted_constraint_violation = max_violation
+        if not added:
+            return result
+    raise RuntimeError(f"Constraint generation did not converge in {max_iterations} iterations.")
 
 
 def make_wp_dataframe(y, x, b, z=None):

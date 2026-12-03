@@ -32,10 +32,10 @@ def test_missing_year_not_bridged(tech):
     d=pd.DataFrame({'id':['a','b','b','a','b'],'year':[2016,2016,2017,2018,2018],
                     'x':[1.]*5,'y':[1.,1.,2.,4.,4.]})
     r=DEA.mq(d,'id','year','x=y',tech=tech).optimize(solver='highs')
-    col='mqpi' if tech==GLOBAL else 'MQ'
-    assert pd.isna(r.loc[3,col])
-    assert pd.isna(r.loc[3,'MEFFCH']) and pd.isna(r.loc[3,'MTECHCH'])
-    assert r.loc[4,col] == pytest.approx(2.)
+    eff_col, tech_col = ('EC', 'BPC') if tech == GLOBAL else ('MEFFCH', 'MTECHCH')
+    assert pd.isna(r.loc[3, 'MQ'])
+    assert pd.isna(r.loc[3, eff_col]) and pd.isna(r.loc[3, tech_col])
+    assert r.loc[4, 'MQ'] == pytest.approx(2.)
 
 
 @pytest.mark.parametrize('width', [1,2,3,4,5])

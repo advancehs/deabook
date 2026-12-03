@@ -49,6 +49,10 @@ def sweet(x, xref=None):
         x_arr = np.asarray(x, dtype=float)
         for i in range(n):
             d = np.sum((arr - x_arr[i, :]) ** 2, axis=1)
+            # The self pair is discarded by cg_pairs; select a distinct neighbor.
+            d[np.asarray(xref.index == x.index[i])] = np.inf
+            if not np.isfinite(d).any():
+                continue
             h = int(np.argmin(d))
             cutactive[i, h] = 1
 
