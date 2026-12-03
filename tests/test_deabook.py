@@ -43,7 +43,8 @@ import pyomo.environ  # noqa: F401  (registers solver plugins for detection)
 # ---------------------------------------------------------------------------
 def _solver_available(name):
     try:
-        return bool(pyomo.environ.SolverFactory(name).available(exception_flag=False))
+        solver = pyomo.environ.SolverFactory(name)
+        return bool(solver.available(exception_flag=False) and solver.license_is_valid())
     except Exception:
         return False
 
